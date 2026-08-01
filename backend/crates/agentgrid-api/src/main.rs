@@ -1,8 +1,9 @@
 //! AgentGrid HTTP API server.
 
-use std::error::Error;
+use std::{env, error::Error};
 
-use agentgrid_api::{DEFAULT_ADDRESS, app};
+use agentgrid_api::{AppState, DEFAULT_ADDRESS, app};
+use agentgrid_db::Database;
 use tokio::net::TcpListener;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
@@ -11,14 +12,26 @@ type DynError = Box<dyn Error + Send + Sync>;
 
 #[tokio::main]
 async fn main() -> Result<(), DynError> {
+    let _ = dotenvy::dotenv();
+
     initialize_tracing()?;
+
+    let database_url = env::var("DATABASE_URL")?;
+    let database = Database::connect(&database_url).await?;
+
+    database.run_migrations().await?;
+    database.ping().await?;
+
+    info!("PostgreSQL connected and migrations applied");
 
     let listener = TcpListener::bind(DEFAULT_ADDRESS).await?;
     let address = listener.local_addr()?;
 
     info!(%address, "AgentGrid API listening");
 
-    axum::serve(listener, app())
+    let state = AppState::new(database);
+
+    axum::serve(listener, app(state))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 

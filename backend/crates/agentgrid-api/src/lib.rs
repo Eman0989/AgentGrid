@@ -1,12 +1,35 @@
 //! HTTP routes and response models for the AgentGrid API.
 
 use agentgrid_core::ExecutionState;
-use axum::{Json, Router, routing::get};
+use agentgrid_db::Database;
+use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
 use serde::{Deserialize, Serialize};
 use tower_http::trace::TraceLayer;
 
 /// Default development address used by the AgentGrid API.
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8080";
+
+/// Shared state available to HTTP route handlers.
+#[derive(Debug, Clone)]
+pub struct AppState {
+    database: Option<Database>,
+}
+
+impl AppState {
+    /// Creates application state with an active PostgreSQL connection.
+    #[must_use]
+    pub fn new(database: Database) -> Self {
+        Self {
+            database: Some(database),
+        }
+    }
+
+    /// Creates application state without a database for isolated route tests.
+    #[must_use]
+    pub const fn without_database() -> Self {
+        Self { database: None }
+    }
+}
 
 /// Response returned by the health-check endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -14,6 +37,7 @@ pub struct HealthResponse {
     pub status: String,
     pub service: String,
     pub version: String,
+    pub database: String,
 }
 
 /// Response returned by the versioned API status endpoint.
@@ -23,38 +47,68 @@ pub struct ApiStatusResponse {
     pub service: String,
     pub api_version: String,
     pub accepting_requests: bool,
+    pub database: String,
 }
 
 /// Creates the AgentGrid HTTP router.
-pub fn app() -> Router {
+pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/api/v1/status", get(api_status))
         .layer(TraceLayer::new_for_http())
+        .with_state(state)
 }
 
-async fn health() -> Json<HealthResponse> {
-    Json(HealthResponse {
-        status: "ok".to_owned(),
-        service: "agentgrid-api".to_owned(),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-    })
+async fn database_health(state: &AppState) -> (&'static str, bool) {
+    match &state.database {
+        Some(database) => match database.ping().await {
+            Ok(()) => ("connected", true),
+            Err(_) => ("unhealthy", false),
+        },
+        None => ("not_configured", true),
+    }
 }
 
-async fn api_status() -> Json<ApiStatusResponse> {
+async fn health(State(state): State<AppState>) -> impl IntoResponse {
+    let (database_status, database_available) = database_health(&state).await;
+
+    let (http_status, service_status) = if database_available {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "degraded")
+    };
+
+    (
+        http_status,
+        Json(HealthResponse {
+            status: service_status.to_owned(),
+            service: "agentgrid-api".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            database: database_status.to_owned(),
+        }),
+    )
+}
+
+async fn api_status(State(state): State<AppState>) -> Json<ApiStatusResponse> {
     let initial_state = ExecutionState::Pending;
+    let (database_status, database_available) = database_health(&state).await;
 
     Json(ApiStatusResponse {
-        status: "operational".to_owned(),
+        status: if database_available {
+            "operational".to_owned()
+        } else {
+            "degraded".to_owned()
+        },
         service: "agentgrid-api".to_owned(),
         api_version: "v1".to_owned(),
-        accepting_requests: !initial_state.is_terminal(),
+        accepting_requests: database_available && !initial_state.is_terminal(),
+        database: database_status.to_owned(),
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ApiStatusResponse, HealthResponse, app};
+    use super::{ApiStatusResponse, AppState, HealthResponse, app};
     use axum::{
         body::Body,
         http::{Request, StatusCode},
@@ -64,7 +118,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_route_returns_ok() -> Result<(), Box<dyn std::error::Error>> {
-        let response = app()
+        let response = app(AppState::without_database())
             .oneshot(Request::builder().uri("/health").body(Body::empty())?)
             .await?;
 
@@ -76,13 +130,14 @@ mod tests {
         assert_eq!(payload.status, "ok");
         assert_eq!(payload.service, "agentgrid-api");
         assert_eq!(payload.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(payload.database, "not_configured");
 
         Ok(())
     }
 
     #[tokio::test]
     async fn status_route_returns_operational_state() -> Result<(), Box<dyn std::error::Error>> {
-        let response = app()
+        let response = app(AppState::without_database())
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/status")
@@ -97,6 +152,7 @@ mod tests {
 
         assert_eq!(payload.status, "operational");
         assert_eq!(payload.api_version, "v1");
+        assert_eq!(payload.database, "not_configured");
         assert!(payload.accepting_requests);
 
         Ok(())
@@ -104,7 +160,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_route_returns_not_found() -> Result<(), Box<dyn std::error::Error>> {
-        let response = app()
+        let response = app(AppState::without_database())
             .oneshot(Request::builder().uri("/unknown").body(Body::empty())?)
             .await?;
 

@@ -1,9 +1,50 @@
-//! AgentGrid HTTP API entry point.
+//! AgentGrid HTTP API server.
 
-use agentgrid_core::ExecutionState;
+use std::error::Error;
 
-fn main() {
-    let initial_state = ExecutionState::Pending;
+use agentgrid_api::{DEFAULT_ADDRESS, app};
+use tokio::net::TcpListener;
+use tracing::{error, info};
+use tracing_subscriber::EnvFilter;
 
-    println!("AgentGrid API foundation ready. Initial execution state: {initial_state:?}");
+type DynError = Box<dyn Error + Send + Sync>;
+
+#[tokio::main]
+async fn main() -> Result<(), DynError> {
+    initialize_tracing()?;
+
+    let listener = TcpListener::bind(DEFAULT_ADDRESS).await?;
+    let address = listener.local_addr()?;
+
+    info!(%address, "AgentGrid API listening");
+
+    axum::serve(listener, app())
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    Ok(())
+}
+
+fn initialize_tracing() -> Result<(), DynError> {
+    let filter = match EnvFilter::try_from_default_env() {
+        Ok(filter) => filter,
+        Err(_) => EnvFilter::new("agentgrid_api=debug,tower_http=debug"),
+    };
+
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .compact()
+        .try_init()?;
+
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => info!("shutdown signal received"),
+        Err(error) => {
+            error!(%error, "failed to listen for shutdown signal");
+        }
+    }
 }

@@ -4,7 +4,7 @@ use sqlx::PgPool;
 
 use crate::{
     Approval, AuditEvent, Execution, McpServer, NewApproval, NewAuditEvent, NewExecution,
-    NewMcpServer, NewPolicy, NewTool, Policy, Tool,
+    NewMcpServer, NewPolicy, NewTool, Policy, PolicyResolution, PolicyResolvedExecution, Tool,
 };
 
 /// Repository for AgentGrid control-plane persistence.
@@ -841,5 +841,171 @@ impl ControlPlaneRepository {
         transaction.commit().await?;
 
         Ok(Some(execution))
+    }
+}
+
+impl ControlPlaneRepository {
+    /// Creates an execution and persists its policy outcome atomically.
+    ///
+    /// An approval record is created only when the policy resolution
+    /// requires human review. The execution, approval, and audit event
+    /// are committed together.
+    pub async fn create_policy_resolved_execution(
+        &self,
+        request: &NewExecution,
+        resolution: &PolicyResolution,
+    ) -> Result<PolicyResolvedExecution, sqlx::Error> {
+        let mut transaction = self.pool.begin().await?;
+
+        let (status, event_type, error_message, audit_actor): (&str, &str, Option<&str>, &str) =
+            match resolution {
+                PolicyResolution::Allow => ("pending", "policy.allowed", None, "policy-engine"),
+                PolicyResolution::Deny { reason } => (
+                    "denied",
+                    "policy.denied",
+                    Some(reason.as_str()),
+                    "policy-engine",
+                ),
+                PolicyResolution::RequireApproval => (
+                    "awaiting_approval",
+                    "approval.requested",
+                    None,
+                    request.requested_by.as_str(),
+                ),
+            };
+
+        let execution = sqlx::query_as::<_, Execution>(
+            r#"
+            INSERT INTO agentgrid.executions (
+                server_id,
+                tool_id,
+                policy_id,
+                status,
+                requested_by,
+                input,
+                error_message,
+                completed_at
+            )
+            VALUES (
+                $1,
+                $2,
+                $3,
+                $4,
+                $5,
+                $6,
+                $7,
+                CASE
+                    WHEN $4 = 'denied' THEN NOW()
+                    ELSE NULL
+                END
+            )
+            RETURNING
+                id,
+                server_id,
+                tool_id,
+                policy_id,
+                status,
+                requested_by,
+                input,
+                output,
+                error_message,
+                requested_at,
+                started_at,
+                completed_at,
+                duration_ms,
+                updated_at
+            "#,
+        )
+        .bind(request.server_id)
+        .bind(request.tool_id)
+        .bind(request.policy_id)
+        .bind(status)
+        .bind(&request.requested_by)
+        .bind(&request.input)
+        .bind(error_message)
+        .fetch_one(&mut *transaction)
+        .await?;
+
+        let approval = match resolution {
+            PolicyResolution::RequireApproval => {
+                let approval = sqlx::query_as::<_, Approval>(
+                    r#"
+                    INSERT INTO agentgrid.approvals (
+                        execution_id
+                    )
+                    VALUES ($1)
+                    RETURNING
+                        id,
+                        execution_id,
+                        status,
+                        requested_at,
+                        decided_at,
+                        decided_by,
+                        decision_reason,
+                        expires_at,
+                        updated_at
+                    "#,
+                )
+                .bind(execution.id)
+                .fetch_one(&mut *transaction)
+                .await?;
+
+                Some(approval)
+            }
+            PolicyResolution::Allow | PolicyResolution::Deny { .. } => None,
+        };
+
+        let details = match resolution {
+            PolicyResolution::Allow => serde_json::json!({
+                "policy_id": execution.policy_id,
+                "decision": "allow",
+                "status": execution.status,
+                "requested_by": execution.requested_by,
+            }),
+            PolicyResolution::Deny { reason } => serde_json::json!({
+                "policy_id": execution.policy_id,
+                "decision": "deny",
+                "status": execution.status,
+                "reason": reason,
+                "requested_by": execution.requested_by,
+            }),
+            PolicyResolution::RequireApproval => serde_json::json!({
+                "policy_id": execution.policy_id,
+                "decision": "require_approval",
+                "status": execution.status,
+                "approval_id": approval
+                    .as_ref()
+                    .map(|approval| approval.id),
+                "expires_at": approval
+                    .as_ref()
+                    .and_then(|approval| approval.expires_at.as_ref()),
+                "requested_by": execution.requested_by,
+            }),
+        };
+
+        sqlx::query(
+            r#"
+            INSERT INTO agentgrid.audit_events (
+                execution_id,
+                actor,
+                event_type,
+                details
+            )
+            VALUES ($1, $2, $3, $4)
+            "#,
+        )
+        .bind(execution.id)
+        .bind(audit_actor)
+        .bind(event_type)
+        .bind(details)
+        .execute(&mut *transaction)
+        .await?;
+
+        transaction.commit().await?;
+
+        Ok(PolicyResolvedExecution {
+            execution,
+            approval,
+        })
     }
 }

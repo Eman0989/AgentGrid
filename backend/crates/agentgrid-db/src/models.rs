@@ -173,6 +173,24 @@ impl NewExecution {
     }
 }
 
+/// The policy-engine outcome applied while creating an execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyResolution {
+    /// The execution may proceed without human review.
+    Allow,
+    /// The execution is rejected before it can start.
+    Deny { reason: String },
+    /// The execution must wait for an approval decision.
+    RequireApproval,
+}
+
+/// An execution and any approval created by one atomic policy decision.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PolicyResolvedExecution {
+    pub execution: Execution,
+    pub approval: Option<Approval>,
+}
+
 /// An approval request associated with an execution.
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow, PartialEq)]
 pub struct Approval {

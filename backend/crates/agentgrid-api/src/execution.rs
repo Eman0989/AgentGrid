@@ -1,6 +1,9 @@
 //! Execution lifecycle routes for the AgentGrid control plane.
 
-use agentgrid_db::{AuditEvent, ControlPlaneRepository, Execution, NewExecution};
+use agentgrid_db::{
+    AuditEvent, ControlPlaneRepository, Execution, NewExecution, Policy, PolicyResolution,
+};
+use agentgrid_policy::{PolicyDecision, PolicyRule, PolicyScope, evaluate_policies};
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -35,13 +38,12 @@ pub(crate) fn router() -> Router<AppState> {
         )
 }
 
-/// Request body used to create a pending execution.
+/// Request body used to create a policy-evaluated execution.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct CreateExecutionRequest {
     pub server_id: i64,
     pub tool_id: i64,
-    #[serde(default)]
-    pub policy_id: Option<i64>,
     pub requested_by: String,
     #[serde(default)]
     pub input: Option<Value>,
@@ -61,14 +63,6 @@ impl CreateExecutionRequest {
             ));
         }
 
-        if let Some(policy_id) = self.policy_id
-            && policy_id <= 0
-        {
-            return Err(ApiError::invalid_request(
-                "policy_id must be greater than zero",
-            ));
-        }
-
         if self.requested_by.trim().is_empty() {
             return Err(ApiError::invalid_request("requested_by must not be empty"));
         }
@@ -82,14 +76,14 @@ impl CreateExecutionRequest {
         Ok(())
     }
 
-    fn into_model(self) -> NewExecution {
+    fn into_model(self, policy_id: Option<i64>) -> NewExecution {
         let mut execution = NewExecution::pending(
             self.server_id,
             self.tool_id,
             self.requested_by.trim().to_owned(),
         );
 
-        execution.policy_id = self.policy_id;
+        execution.policy_id = policy_id;
         execution.input = self.input.unwrap_or_else(|| json!({}));
 
         execution
@@ -116,6 +110,58 @@ impl FailExecutionRequest {
 
         Ok(())
     }
+}
+
+fn normalize_policy(policy: &Policy) -> Result<PolicyRule, ApiError> {
+    let scope = match policy.scope_kind.as_str() {
+        "global" => PolicyScope::Global,
+        "server" => PolicyScope::Server {
+            server_id: policy.server_id.ok_or_else(|| {
+                ApiError::database(format!("Policy {} is missing server_id", policy.id,))
+            })?,
+        },
+        "tool" => {
+            let server_id = policy.server_id.ok_or_else(|| {
+                ApiError::database(format!("Policy {} is missing server_id", policy.id,))
+            })?;
+
+            let tool_id = policy.tool_id.ok_or_else(|| {
+                ApiError::database(format!("Policy {} is missing tool_id", policy.id,))
+            })?;
+
+            PolicyScope::Tool { server_id, tool_id }
+        }
+        invalid_scope => {
+            return Err(ApiError::database(format!(
+                "Policy {} has invalid scope_kind {invalid_scope}",
+                policy.id,
+            )));
+        }
+    };
+
+    let decision = match policy.effect.as_str() {
+        "allow" => PolicyDecision::Allow,
+        "deny" => PolicyDecision::Deny,
+        "require_approval" => PolicyDecision::RequireApproval,
+        invalid_effect => {
+            return Err(ApiError::database(format!(
+                "Policy {} has invalid effect {invalid_effect}",
+                policy.id,
+            )));
+        }
+    };
+
+    let conditions = policy.conditions.as_object().ok_or_else(|| {
+        ApiError::database(format!("Policy {} has non-object conditions", policy.id,))
+    })?;
+
+    Ok(PolicyRule {
+        id: policy.id,
+        scope,
+        decision,
+        priority: policy.priority,
+        has_conditions: !conditions.is_empty(),
+    })
 }
 
 async fn load_execution(
@@ -161,40 +207,46 @@ async fn create_execution(
         return Err(ApiError::conflict("The selected tool is disabled"));
     }
 
-    if let Some(policy_id) = request.policy_id {
-        let policies = repository
-            .list_active_policies()
-            .await
-            .map_err(ApiError::database)?;
-
-        let policy = policies
-            .iter()
-            .find(|policy| policy.id == policy_id)
-            .ok_or_else(|| ApiError::not_found("Active policy", policy_id))?;
-
-        let scope_matches = match policy.scope_kind.as_str() {
-            "global" => true,
-            "server" => policy.server_id == Some(request.server_id),
-            "tool" => {
-                policy.server_id == Some(request.server_id)
-                    && policy.tool_id == Some(request.tool_id)
-            }
-            _ => false,
-        };
-
-        if !scope_matches {
-            return Err(ApiError::invalid_request(
-                "The selected policy does not apply to this server and tool",
-            ));
-        }
-    }
-
-    let execution = repository
-        .create_execution(&request.into_model())
+    let active_policies = repository
+        .list_active_policies()
         .await
         .map_err(ApiError::database)?;
 
-    Ok((StatusCode::CREATED, Json(execution)))
+    let policy_rules = active_policies
+        .iter()
+        .map(normalize_policy)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let evaluation = evaluate_policies(&policy_rules, request.server_id, request.tool_id);
+
+    let resolution = match evaluation.decision {
+        PolicyDecision::Allow => PolicyResolution::Allow,
+        PolicyDecision::Deny => {
+            let reason = match evaluation.policy_id {
+                Some(policy_id) => {
+                    format!(
+                        "Execution denied by policy {policy_id}"
+                    )
+                }
+                None => (
+                    "Execution denied because no active policy matched the selected server and tool"
+                )
+                    .to_owned(),
+            };
+
+            PolicyResolution::Deny { reason }
+        }
+        PolicyDecision::RequireApproval => PolicyResolution::RequireApproval,
+    };
+
+    let execution_request = request.into_model(evaluation.policy_id);
+
+    let resolved = repository
+        .create_policy_resolved_execution(&execution_request, &resolution)
+        .await
+        .map_err(ApiError::database)?;
+
+    Ok((StatusCode::CREATED, Json(resolved.execution)))
 }
 
 async fn get_execution(
@@ -280,6 +332,7 @@ async fn list_audit_events(
 
 #[cfg(test)]
 mod tests {
+    use super::CreateExecutionRequest;
     use axum::{
         body::Body,
         http::{Request, StatusCode},
@@ -288,6 +341,21 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::{AppState, ErrorResponse, app};
+
+    #[test]
+    fn client_policy_id_is_rejected() {
+        let result = serde_json::from_str::<CreateExecutionRequest>(
+            r#"{
+                    "server_id": 1,
+                    "tool_id": 2,
+                    "policy_id": 99,
+                    "requested_by": "test-user",
+                    "input": {}
+                }"#,
+        );
+
+        assert!(result.is_err());
+    }
 
     #[tokio::test]
     async fn invalid_execution_request_returns_validation_error()

@@ -3256,7 +3256,7 @@ function DashboardScreen() {
     ? "Control plane unavailable"
     : dashboardSnapshot
       ? isOperational
-        ? "{systemStatusTitle}"
+        ? "Control plane healthy"
         : "Control plane degraded"
       : "Checking control plane";
 

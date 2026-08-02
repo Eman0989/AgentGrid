@@ -45,6 +45,7 @@ import {
 import * as THREE from 'three'
 
 import McpServerManagement from './components/McpServerManagement'
+import { PolicyApprovalManagement } from './components/PolicyApprovalManagement'
 import SplashOverlay from './components/SplashOverlay'
 import {
   loadDashboardSnapshot,
@@ -3884,6 +3885,24 @@ function DashboardScreen() {
             </motion.section>
 
               </>
+            ) : activeSection === "policies" ? (
+              <PolicyApprovalManagement
+                policies={
+                  dashboardSnapshot?.policies ?? []
+                }
+                servers={
+                  dashboardSnapshot?.servers ?? []
+                }
+                tools={
+                  dashboardSnapshot?.tools ?? []
+                }
+                executions={
+                  dashboardSnapshot?.executions ?? []
+                }
+                onChanged={() =>
+                  refreshDashboard()
+                }
+              />
             ) : activeSection === "mcpServers" ? (
               <McpServerManagement
                 servers={

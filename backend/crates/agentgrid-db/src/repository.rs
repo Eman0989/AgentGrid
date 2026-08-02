@@ -343,6 +343,116 @@ impl ControlPlaneRepository {
         .await
     }
 
+    /// Retrieves a policy by its identifier.
+    pub async fn get_policy(&self, policy_id: i64) -> Result<Option<Policy>, sqlx::Error> {
+        sqlx::query_as::<_, Policy>(
+            r#"
+            SELECT
+                id,
+                name,
+                scope_kind,
+                server_id,
+                tool_id,
+                effect,
+                priority,
+                conditions,
+                enabled,
+                created_at,
+                updated_at
+            FROM agentgrid.policies
+            WHERE id = $1
+            "#,
+        )
+        .bind(policy_id)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// Lists all policies in evaluation order.
+    pub async fn list_policies(&self) -> Result<Vec<Policy>, sqlx::Error> {
+        sqlx::query_as::<_, Policy>(
+            r#"
+            SELECT
+                id,
+                name,
+                scope_kind,
+                server_id,
+                tool_id,
+                effect,
+                priority,
+                conditions,
+                enabled,
+                created_at,
+                updated_at
+            FROM agentgrid.policies
+            ORDER BY priority, id
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    /// Updates an existing control-plane policy.
+    pub async fn update_policy(
+        &self,
+        policy_id: i64,
+        policy: &NewPolicy,
+    ) -> Result<Option<Policy>, sqlx::Error> {
+        sqlx::query_as::<_, Policy>(
+            r#"
+            UPDATE agentgrid.policies
+            SET
+                name = $2,
+                scope_kind = $3,
+                server_id = $4,
+                tool_id = $5,
+                effect = $6,
+                priority = $7,
+                conditions = $8,
+                enabled = $9
+            WHERE id = $1
+            RETURNING
+                id,
+                name,
+                scope_kind,
+                server_id,
+                tool_id,
+                effect,
+                priority,
+                conditions,
+                enabled,
+                created_at,
+                updated_at
+            "#,
+        )
+        .bind(policy_id)
+        .bind(policy.name.trim())
+        .bind(&policy.scope_kind)
+        .bind(policy.server_id)
+        .bind(policy.tool_id)
+        .bind(&policy.effect)
+        .bind(policy.priority)
+        .bind(&policy.conditions)
+        .bind(policy.enabled)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// Deletes a control-plane policy.
+    pub async fn delete_policy(&self, policy_id: i64) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query(
+            r#"
+            DELETE FROM agentgrid.policies
+            WHERE id = $1
+            "#,
+        )
+        .bind(policy_id)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Lists enabled policies in evaluation order.
     pub async fn list_active_policies(&self) -> Result<Vec<Policy>, sqlx::Error> {
         sqlx::query_as::<_, Policy>(

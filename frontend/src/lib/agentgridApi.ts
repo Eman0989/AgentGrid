@@ -53,6 +53,43 @@ export type Policy = {
   updated_at: string;
 };
 
+export type PolicyScopeKind = "global" | "server" | "tool";
+
+export type PolicyEffect = "allow" | "deny" | "require_approval";
+
+export type CreatePolicyInput = {
+  name: string;
+  scope_kind: PolicyScopeKind;
+  server_id?: number;
+  tool_id?: number;
+  effect: PolicyEffect;
+  priority?: number;
+  conditions?: Record<string, unknown>;
+  enabled?: boolean;
+};
+
+export type UpdatePolicyInput = Partial<CreatePolicyInput>;
+
+export type ApprovalDecision = "approved" | "rejected";
+
+export type Approval = {
+  id: number;
+  execution_id: number;
+  status: string;
+  requested_at: string;
+  decided_at: string | null;
+  decided_by: string | null;
+  decision_reason: string | null;
+  expires_at: string | null;
+  updated_at: string;
+};
+
+export type DecideApprovalInput = {
+  decision: ApprovalDecision;
+  decided_by: string;
+  decision_reason?: string;
+};
+
 export type Execution = {
   id: number;
   server_id: number;
@@ -167,6 +204,60 @@ export async function discoverMcpServerTools(
   return requestJson<Tool[]>(`/api/v1/mcp-servers/${serverId}/discover-tools`, {
     method: "POST",
   });
+}
+
+export async function createPolicy(input: CreatePolicyInput): Promise<Policy> {
+  return requestJson<Policy>("/api/v1/policies", {
+    method: "POST",
+    body: input,
+  });
+}
+
+export async function getPolicy(policyId: number): Promise<Policy> {
+  return requestJson<Policy>(`/api/v1/policies/${policyId}`);
+}
+
+export async function updatePolicy(
+  policyId: number,
+  input: UpdatePolicyInput,
+): Promise<Policy> {
+  return requestJson<Policy>(`/api/v1/policies/${policyId}`, {
+    method: "PATCH",
+    body: input,
+  });
+}
+
+export async function deletePolicy(policyId: number): Promise<void> {
+  await requestJson<void>(`/api/v1/policies/${policyId}`, {
+    method: "DELETE",
+  });
+}
+
+export async function getExecutionApproval(
+  executionId: number,
+): Promise<Approval> {
+  return requestJson<Approval>(`/api/v1/executions/${executionId}/approval`);
+}
+
+export async function requestExecutionApproval(
+  executionId: number,
+): Promise<Approval> {
+  return requestJson<Approval>(`/api/v1/executions/${executionId}/approval`, {
+    method: "POST",
+  });
+}
+
+export async function decideExecutionApproval(
+  executionId: number,
+  input: DecideApprovalInput,
+): Promise<Approval> {
+  return requestJson<Approval>(
+    `/api/v1/executions/${executionId}/approval/decision`,
+    {
+      method: "POST",
+      body: input,
+    },
+  );
 }
 
 export async function loadDashboardSnapshot(

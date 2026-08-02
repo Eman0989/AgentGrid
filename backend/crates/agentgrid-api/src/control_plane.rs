@@ -35,6 +35,10 @@ pub(crate) fn router() -> Router<AppState> {
             axum::routing::post(discover_tools),
         )
         .route("/api/v1/policies", get(list_policies).post(create_policy))
+        .route(
+            "/api/v1/policies/{policy_id}",
+            get(get_policy).patch(update_policy).delete(delete_policy),
+        )
 }
 
 /// Request body used to register an MCP server.
@@ -329,6 +333,124 @@ impl CreatePolicyRequest {
     }
 }
 
+/// Request body used to partially update a policy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatePolicyRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub scope_kind: Option<String>,
+    #[serde(default)]
+    pub server_id: Option<i64>,
+    #[serde(default)]
+    pub tool_id: Option<i64>,
+    #[serde(default)]
+    pub effect: Option<String>,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
+    pub conditions: Option<Value>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+impl UpdatePolicyRequest {
+    fn validate(&self) -> Result<(), ApiError> {
+        if self.name.is_none()
+            && self.scope_kind.is_none()
+            && self.server_id.is_none()
+            && self.tool_id.is_none()
+            && self.effect.is_none()
+            && self.priority.is_none()
+            && self.conditions.is_none()
+            && self.enabled.is_none()
+        {
+            return Err(ApiError::invalid_request(
+                "At least one policy field must be provided",
+            ));
+        }
+
+        if let Some(name) = &self.name
+            && name.trim().is_empty()
+        {
+            return Err(ApiError::invalid_request("Policy name must not be empty"));
+        }
+
+        if let Some(scope_kind) = &self.scope_kind
+            && !matches!(scope_kind.as_str(), "global" | "server" | "tool")
+        {
+            return Err(ApiError::invalid_request(
+                "scope_kind must be global, server, or tool",
+            ));
+        }
+
+        if let Some(server_id) = self.server_id
+            && server_id <= 0
+        {
+            return Err(ApiError::invalid_request(
+                "server_id must be greater than zero",
+            ));
+        }
+
+        if let Some(tool_id) = self.tool_id
+            && tool_id <= 0
+        {
+            return Err(ApiError::invalid_request(
+                "tool_id must be greater than zero",
+            ));
+        }
+
+        if let Some(effect) = &self.effect
+            && !matches!(effect.as_str(), "allow" | "deny" | "require_approval")
+        {
+            return Err(ApiError::invalid_request(
+                "effect must be allow, deny, or require_approval",
+            ));
+        }
+
+        if let Some(conditions) = &self.conditions
+            && !conditions.is_object()
+        {
+            return Err(ApiError::invalid_request(
+                "conditions must be a JSON object",
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn apply_to(self, policy: Policy) -> CreatePolicyRequest {
+        let scope_kind = self.scope_kind.unwrap_or(policy.scope_kind);
+
+        let mut server_id = self.server_id.or(policy.server_id);
+
+        let mut tool_id = self.tool_id.or(policy.tool_id);
+
+        match scope_kind.as_str() {
+            "global" => {
+                server_id = None;
+                tool_id = None;
+            }
+            "server" => {
+                tool_id = None;
+            }
+            _ => {}
+        }
+
+        CreatePolicyRequest {
+            name: self.name.unwrap_or(policy.name),
+            scope_kind,
+            server_id,
+            tool_id,
+            effect: self.effect.unwrap_or(policy.effect),
+            priority: Some(self.priority.unwrap_or(policy.priority)),
+            conditions: Some(self.conditions.unwrap_or(policy.conditions)),
+            enabled: Some(self.enabled.unwrap_or(policy.enabled)),
+        }
+    }
+}
+
 async fn create_mcp_server(
     State(state): State<AppState>,
     Json(request): Json<CreateMcpServerRequest>,
@@ -558,9 +680,95 @@ async fn list_policies(State(state): State<AppState>) -> Result<Json<Vec<Policy>
     let repository = state.repository()?;
 
     let policies = repository
-        .list_active_policies()
+        .list_policies()
         .await
         .map_err(ApiError::database)?;
 
     Ok(Json(policies))
+}
+
+async fn get_policy(
+    State(state): State<AppState>,
+    Path(policy_id): Path<i64>,
+) -> Result<Json<Policy>, ApiError> {
+    let repository = state.repository()?;
+
+    let policy = repository
+        .get_policy(policy_id)
+        .await
+        .map_err(ApiError::database)?
+        .ok_or_else(|| ApiError::not_found("Policy", policy_id))?;
+
+    Ok(Json(policy))
+}
+
+async fn update_policy(
+    State(state): State<AppState>,
+    Path(policy_id): Path<i64>,
+    Json(request): Json<UpdatePolicyRequest>,
+) -> Result<Json<Policy>, ApiError> {
+    request.validate()?;
+
+    let repository = state.repository()?;
+
+    let existing_policy = repository
+        .get_policy(policy_id)
+        .await
+        .map_err(ApiError::database)?
+        .ok_or_else(|| ApiError::not_found("Policy", policy_id))?;
+
+    let merged_request = request.apply_to(existing_policy);
+
+    merged_request.validate()?;
+
+    if let Some(server_id) = merged_request.server_id {
+        let server_exists = repository
+            .get_mcp_server(server_id)
+            .await
+            .map_err(ApiError::database)?
+            .is_some();
+
+        if !server_exists {
+            return Err(ApiError::not_found("MCP server", server_id));
+        }
+    }
+
+    if let (Some(server_id), Some(tool_id)) = (merged_request.server_id, merged_request.tool_id) {
+        let tools = repository
+            .list_tools_by_server(server_id)
+            .await
+            .map_err(ApiError::database)?;
+
+        let tool_exists = tools.iter().any(|tool| tool.id == tool_id);
+
+        if !tool_exists {
+            return Err(ApiError::not_found("Tool", tool_id));
+        }
+    }
+
+    let policy = repository
+        .update_policy(policy_id, &merged_request.into_model())
+        .await
+        .map_err(ApiError::database)?
+        .ok_or_else(|| ApiError::not_found("Policy", policy_id))?;
+
+    Ok(Json(policy))
+}
+
+async fn delete_policy(
+    State(state): State<AppState>,
+    Path(policy_id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    let repository = state.repository()?;
+
+    let deleted = repository
+        .delete_policy(policy_id)
+        .await
+        .map_err(ApiError::database)?;
+
+    if !deleted {
+        return Err(ApiError::not_found("Policy", policy_id));
+    }
+
+    Ok(StatusCode::NO_CONTENT)
 }

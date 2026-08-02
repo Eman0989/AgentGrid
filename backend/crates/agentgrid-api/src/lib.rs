@@ -9,7 +9,7 @@ use tower_http::trace::TraceLayer;
 mod control_plane;
 mod error;
 
-pub use control_plane::{CreateMcpServerRequest, CreateToolRequest};
+pub use control_plane::{CreateMcpServerRequest, CreatePolicyRequest, CreateToolRequest};
 pub use error::ErrorResponse;
 
 use error::ApiError;
@@ -190,6 +190,36 @@ mod tests {
         let payload: ErrorResponse = serde_json::from_slice(&body)?;
 
         assert_eq!(payload.code, "database_unavailable");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_policy_scope_returns_validation_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let response = app(AppState::without_database())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/policies")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{
+                            "name": "Invalid global policy",
+                            "scope_kind": "global",
+                            "server_id": 1,
+                            "effect": "allow"
+                        }"#,
+                    ))?,
+            )
+            .await?;
+
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let body = response.into_body().collect().await?.to_bytes();
+        let payload: ErrorResponse = serde_json::from_slice(&body)?;
+
+        assert_eq!(payload.code, "invalid_request");
 
         Ok(())
     }

@@ -1,6 +1,6 @@
 //! Versioned HTTP routes for AgentGrid control-plane resources.
 
-use agentgrid_db::{McpServer, NewMcpServer, NewTool, Tool};
+use agentgrid_db::{McpServer, NewMcpServer, NewPolicy, NewTool, Policy, Tool};
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -27,6 +27,7 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/v1/mcp-servers/{server_id}/tools",
             get(list_tools).post(create_tool),
         )
+        .route("/api/v1/policies", get(list_policies).post(create_policy))
 }
 
 /// Request body used to register an MCP server.
@@ -137,6 +138,109 @@ impl CreateToolRequest {
     }
 }
 
+/// Request body used to create a control-plane policy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CreatePolicyRequest {
+    pub name: String,
+    pub scope_kind: String,
+    #[serde(default)]
+    pub server_id: Option<i64>,
+    #[serde(default)]
+    pub tool_id: Option<i64>,
+    pub effect: String,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
+    pub conditions: Option<Value>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+impl CreatePolicyRequest {
+    fn validate(&self) -> Result<(), ApiError> {
+        if self.name.trim().is_empty() {
+            return Err(ApiError::invalid_request("Policy name must not be empty"));
+        }
+
+        match self.scope_kind.as_str() {
+            "global" => {
+                if self.server_id.is_some() || self.tool_id.is_some() {
+                    return Err(ApiError::invalid_request(
+                        "Global policies must not include server_id or tool_id",
+                    ));
+                }
+            }
+            "server" => {
+                if self.server_id.is_none() || self.tool_id.is_some() {
+                    return Err(ApiError::invalid_request(
+                        "Server policies require server_id and must not include tool_id",
+                    ));
+                }
+            }
+            "tool" => {
+                if self.server_id.is_none() || self.tool_id.is_none() {
+                    return Err(ApiError::invalid_request(
+                        "Tool policies require both server_id and tool_id",
+                    ));
+                }
+            }
+            _ => {
+                return Err(ApiError::invalid_request(
+                    "scope_kind must be global, server, or tool",
+                ));
+            }
+        }
+
+        if let Some(server_id) = self.server_id
+            && server_id <= 0
+        {
+            return Err(ApiError::invalid_request(
+                "server_id must be greater than zero",
+            ));
+        }
+
+        if let Some(tool_id) = self.tool_id
+            && tool_id <= 0
+        {
+            return Err(ApiError::invalid_request(
+                "tool_id must be greater than zero",
+            ));
+        }
+
+        match self.effect.as_str() {
+            "allow" | "deny" | "require_approval" => {}
+            _ => {
+                return Err(ApiError::invalid_request(
+                    "effect must be allow, deny, or require_approval",
+                ));
+            }
+        }
+
+        if let Some(conditions) = &self.conditions
+            && !conditions.is_object()
+        {
+            return Err(ApiError::invalid_request(
+                "conditions must be a JSON object",
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn into_model(self) -> NewPolicy {
+        NewPolicy {
+            name: self.name.trim().to_owned(),
+            scope_kind: self.scope_kind,
+            server_id: self.server_id,
+            tool_id: self.tool_id,
+            effect: self.effect,
+            priority: self.priority.unwrap_or(100),
+            conditions: self.conditions.unwrap_or_else(|| json!({})),
+            enabled: self.enabled.unwrap_or(true),
+        }
+    }
+}
+
 async fn create_mcp_server(
     State(state): State<AppState>,
     Json(request): Json<CreateMcpServerRequest>,
@@ -244,4 +348,56 @@ async fn list_tools(
         .map_err(ApiError::database)?;
 
     Ok(Json(tools))
+}
+
+async fn create_policy(
+    State(state): State<AppState>,
+    Json(request): Json<CreatePolicyRequest>,
+) -> Result<(StatusCode, Json<Policy>), ApiError> {
+    request.validate()?;
+
+    let repository = state.repository()?;
+
+    if let Some(server_id) = request.server_id {
+        let server_exists = repository
+            .get_mcp_server(server_id)
+            .await
+            .map_err(ApiError::database)?
+            .is_some();
+
+        if !server_exists {
+            return Err(ApiError::not_found("MCP server", server_id));
+        }
+    }
+
+    if let (Some(server_id), Some(tool_id)) = (request.server_id, request.tool_id) {
+        let tools = repository
+            .list_tools_by_server(server_id)
+            .await
+            .map_err(ApiError::database)?;
+
+        let tool_exists = tools.iter().any(|tool| tool.id == tool_id);
+
+        if !tool_exists {
+            return Err(ApiError::not_found("Tool", tool_id));
+        }
+    }
+
+    let policy = repository
+        .create_policy(&request.into_model())
+        .await
+        .map_err(ApiError::database)?;
+
+    Ok((StatusCode::CREATED, Json(policy)))
+}
+
+async fn list_policies(State(state): State<AppState>) -> Result<Json<Vec<Policy>>, ApiError> {
+    let repository = state.repository()?;
+
+    let policies = repository
+        .list_active_policies()
+        .await
+        .map_err(ApiError::database)?;
+
+    Ok(Json(policies))
 }

@@ -3889,6 +3889,9 @@ function DashboardScreen() {
                 servers={
                   dashboardSnapshot?.servers ?? []
                 }
+                tools={
+                  dashboardSnapshot?.tools ?? []
+                }
                 onChanged={() =>
                   refreshDashboard()
                 }

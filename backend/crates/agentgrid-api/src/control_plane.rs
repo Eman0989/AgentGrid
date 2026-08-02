@@ -1,6 +1,7 @@
 //! Versioned HTTP routes for AgentGrid control-plane resources.
 
 use agentgrid_db::{McpServer, NewMcpServer, NewPolicy, NewTool, Policy, Tool};
+use agentgrid_mcp::discover_stdio_tools;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -26,6 +27,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/v1/mcp-servers/{server_id}/tools",
             get(list_tools).post(create_tool),
+        )
+        .route(
+            "/api/v1/mcp-servers/{server_id}/discover-tools",
+            axum::routing::post(discover_tools),
         )
         .route("/api/v1/policies", get(list_policies).post(create_policy))
 }
@@ -297,6 +302,55 @@ async fn delete_mcp_server(
     }
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn discover_tools(
+    State(state): State<AppState>,
+    Path(server_id): Path<i64>,
+) -> Result<Json<Vec<Tool>>, ApiError> {
+    let repository = state.repository()?;
+
+    let server = repository
+        .get_mcp_server(server_id)
+        .await
+        .map_err(ApiError::database)?
+        .ok_or_else(|| ApiError::not_found("MCP server", server_id))?;
+
+    if !server.enabled {
+        return Err(ApiError::conflict(
+            "Disabled MCP servers cannot discover tools",
+        ));
+    }
+
+    if server.transport.trim() != "stdio" {
+        return Err(ApiError::invalid_request(
+            "Tool discovery currently supports only stdio MCP servers",
+        ));
+    }
+
+    let discovered_tools = discover_stdio_tools(&server.configuration)
+        .await
+        .map_err(ApiError::mcp_gateway)?;
+
+    let tools = discovered_tools
+        .into_iter()
+        .map(|tool| NewTool {
+            server_id,
+            name: tool.name,
+            description: tool.description,
+            input_schema: tool.input_schema,
+            annotations: tool.annotations,
+            enabled: true,
+        })
+        .collect::<Vec<_>>();
+
+    let synchronized_tools = repository
+        .synchronize_tools(server_id, &tools)
+        .await
+        .map_err(ApiError::database)?
+        .ok_or_else(|| ApiError::not_found("MCP server", server_id))?;
+
+    Ok(Json(synchronized_tools))
 }
 
 async fn create_tool(

@@ -398,6 +398,135 @@ async fn policy_resolved_execution_round_trip() -> Result<(), Box<dyn Error>> {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires the local AgentGrid PostgreSQL database"]
+async fn tool_synchronization_preserves_identifiers() -> Result<(), Box<dyn Error>> {
+    let database_url = env::var("DATABASE_URL")?;
+
+    let database = Database::connect(&database_url).await?;
+    database.run_migrations().await?;
+
+    let repository = database.repository();
+
+    let unique_suffix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+
+    let server = repository
+        .create_mcp_server(&NewMcpServer::new(
+            format!("tool-sync-server-{unique_suffix}"),
+            "stdio",
+        ))
+        .await?;
+
+    let workflow_result: Result<(), Box<dyn Error>> = async {
+        let mut alpha = NewTool::new(server.id, "alpha_tool");
+
+        alpha.description = Some("Initial alpha description".to_owned());
+
+        alpha.input_schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "value": {
+                    "type": "string"
+                }
+            }
+        });
+
+        let beta = NewTool::new(server.id, "beta_tool");
+
+        let initial_tools = vec![alpha.clone(), beta];
+
+        let first_sync = repository
+            .synchronize_tools(server.id, &initial_tools)
+            .await?
+            .ok_or("server was not found during first sync")?;
+
+        assert_eq!(first_sync.len(), 2);
+
+        let alpha_id = first_sync
+            .iter()
+            .find(|tool| tool.name == "alpha_tool")
+            .ok_or("alpha tool was not synchronized")?
+            .id;
+
+        let beta_id = first_sync
+            .iter()
+            .find(|tool| tool.name == "beta_tool")
+            .ok_or("beta tool was not synchronized")?
+            .id;
+
+        alpha.description = Some("Updated alpha description".to_owned());
+
+        alpha.annotations = serde_json::json!({
+            "readOnlyHint": true
+        });
+
+        let gamma = NewTool::new(server.id, "gamma_tool");
+
+        let second_tools = vec![alpha.clone(), gamma];
+
+        let second_sync = repository
+            .synchronize_tools(server.id, &second_tools)
+            .await?
+            .ok_or("server was not found during second sync")?;
+
+        assert_eq!(second_sync.len(), 3);
+
+        let synchronized_alpha = second_sync
+            .iter()
+            .find(|tool| tool.name == "alpha_tool")
+            .ok_or("updated alpha tool was not found")?;
+
+        assert_eq!(synchronized_alpha.id, alpha_id);
+        assert!(synchronized_alpha.enabled);
+        assert_eq!(
+            synchronized_alpha.description.as_deref(),
+            Some("Updated alpha description"),
+        );
+        assert_eq!(
+            synchronized_alpha.annotations,
+            serde_json::json!({
+                "readOnlyHint": true
+            }),
+        );
+
+        let disabled_beta = second_sync
+            .iter()
+            .find(|tool| tool.name == "beta_tool")
+            .ok_or("disabled beta tool was not retained")?;
+
+        assert_eq!(disabled_beta.id, beta_id);
+        assert!(!disabled_beta.enabled);
+
+        let beta_reappeared = NewTool::new(server.id, "beta_tool");
+
+        let third_tools = vec![alpha, beta_reappeared];
+
+        let third_sync = repository
+            .synchronize_tools(server.id, &third_tools)
+            .await?
+            .ok_or("server was not found during third sync")?;
+
+        let reenabled_beta = third_sync
+            .iter()
+            .find(|tool| tool.name == "beta_tool")
+            .ok_or("reappearing beta tool was not found")?;
+
+        assert_eq!(reenabled_beta.id, beta_id);
+        assert!(reenabled_beta.enabled);
+
+        Ok(())
+    }
+    .await;
+
+    let cleanup_result = cleanup_test_server(database.pool(), server.id).await;
+
+    match (workflow_result, cleanup_result) {
+        (Err(workflow_error), _) => Err(workflow_error),
+        (Ok(()), Err(cleanup_error)) => Err(Box::new(cleanup_error) as Box<dyn Error>),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
 async fn cleanup_test_server(pool: &PgPool, server_id: i64) -> Result<(), sqlx::Error> {
     let mut transaction = pool.begin().await?;
 

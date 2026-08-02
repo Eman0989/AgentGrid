@@ -1,7 +1,7 @@
 //! MCP client configuration, transport, and tool-call dispatch.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt::{Display, Formatter},
     path::PathBuf,
@@ -152,15 +152,26 @@ pub struct McpCallOutcome {
     pub is_error: bool,
 }
 
+/// A normalized MCP tool definition ready for persistence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiscoveredTool {
+    pub name: String,
+    pub description: Option<String>,
+    pub input_schema: Value,
+    pub annotations: Value,
+}
+
 /// A controlled failure produced while preparing or performing
 /// an MCP tool call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpDispatchError {
     InvalidConfiguration(String),
     InvalidToolCall(String),
+    InvalidToolDefinition(String),
     Spawn(String),
     Initialize(String),
     Call(String),
+    List(String),
     Timeout {
         stage: &'static str,
         timeout_ms: u64,
@@ -178,6 +189,9 @@ impl Display for McpDispatchError {
             Self::InvalidToolCall(message) => {
                 write!(formatter, "invalid MCP tool call: {message}")
             }
+            Self::InvalidToolDefinition(message) => {
+                write!(formatter, "invalid MCP tool definition: {message}")
+            }
             Self::Spawn(message) => {
                 write!(formatter, "could not start MCP server: {message}")
             }
@@ -186,6 +200,9 @@ impl Display for McpDispatchError {
             }
             Self::Call(message) => {
                 write!(formatter, "MCP tool call failed: {message}")
+            }
+            Self::List(message) => {
+                write!(formatter, "MCP tool discovery failed: {message}")
             }
             Self::Timeout { stage, timeout_ms } => {
                 write!(
@@ -281,6 +298,96 @@ pub async fn call_stdio_tool(
     Ok(McpCallOutcome { output, is_error })
 }
 
+/// Starts one stdio MCP server, retrieves every advertised tool,
+/// and shuts the server down.
+pub async fn discover_stdio_tools(
+    configuration: &Value,
+) -> Result<Vec<DiscoveredTool>, McpDispatchError> {
+    let configuration = StdioServerConfig::from_value(configuration)?;
+    let operation_timeout = Duration::from_millis(configuration.timeout_ms);
+
+    let mut command = Command::new(&configuration.command);
+    command.args(&configuration.args);
+    command.envs(&configuration.env);
+
+    if let Some(cwd) = &configuration.cwd {
+        command.current_dir(cwd);
+    }
+
+    let transport = TokioChildProcess::new(command)
+        .map_err(|error| McpDispatchError::Spawn(error.to_string()))?;
+
+    let initialization = timeout(operation_timeout, ().serve(transport)).await;
+
+    let client = match initialization {
+        Err(_) => {
+            return Err(McpDispatchError::Timeout {
+                stage: "initialization",
+                timeout_ms: configuration.timeout_ms,
+            });
+        }
+        Ok(Err(error)) => {
+            return Err(McpDispatchError::Initialize(error.to_string()));
+        }
+        Ok(Ok(client)) => client,
+    };
+
+    let peer = client.peer().clone();
+    let list_result = timeout(operation_timeout, peer.list_all_tools()).await;
+    let shutdown_result = client.cancel().await;
+
+    let tools = match list_result {
+        Err(_) => {
+            return Err(McpDispatchError::Timeout {
+                stage: "tool discovery",
+                timeout_ms: configuration.timeout_ms,
+            });
+        }
+        Ok(Err(error)) => {
+            return Err(McpDispatchError::List(error.to_string()));
+        }
+        Ok(Ok(tools)) => tools,
+    };
+
+    if let Err(error) = shutdown_result {
+        return Err(McpDispatchError::Shutdown(error.to_string()));
+    }
+
+    let mut names = BTreeSet::new();
+    let mut discovered = Vec::with_capacity(tools.len());
+
+    for tool in tools {
+        let name = tool.name.trim().to_owned();
+
+        if name.is_empty() {
+            return Err(McpDispatchError::InvalidToolDefinition(
+                "tool name must not be empty".to_owned(),
+            ));
+        }
+
+        if !names.insert(name.clone()) {
+            return Err(McpDispatchError::InvalidToolDefinition(format!(
+                "duplicate tool name {name}"
+            )));
+        }
+
+        let annotations = match tool.annotations {
+            Some(annotations) => serde_json::to_value(annotations)
+                .map_err(|error| McpDispatchError::Serialize(error.to_string()))?,
+            None => Value::Object(Map::new()),
+        };
+
+        discovered.push(DiscoveredTool {
+            name,
+            description: tool.description.map(|description| description.into_owned()),
+            input_schema: Value::Object((*tool.input_schema).clone()),
+            annotations,
+        });
+    }
+
+    Ok(discovered)
+}
+
 const fn default_stdio_timeout_ms() -> u64 {
     DEFAULT_STDIO_TIMEOUT_MS
 }
@@ -290,9 +397,25 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        DEFAULT_STDIO_TIMEOUT_MS, MAX_STDIO_TIMEOUT_MS, McpDispatchError, StdioServerConfig,
-        ToolCallRequest, TransportKind,
+        DEFAULT_STDIO_TIMEOUT_MS, DiscoveredTool, MAX_STDIO_TIMEOUT_MS, McpDispatchError,
+        StdioServerConfig, ToolCallRequest, TransportKind,
     };
+
+    #[test]
+    fn discovered_tool_has_database_ready_shape() {
+        let tool = DiscoveredTool {
+            name: "get_forecast".to_owned(),
+            description: Some("Gets a forecast".to_owned()),
+            input_schema: json!({
+                "type": "object"
+            }),
+            annotations: json!({}),
+        };
+
+        assert_eq!(tool.name, "get_forecast");
+        assert!(tool.input_schema.is_object());
+        assert!(tool.annotations.is_object());
+    }
 
     #[test]
     fn stdio_has_expected_name() {

@@ -147,6 +147,100 @@ impl ControlPlaneRepository {
         .await
     }
 
+    /// Synchronizes the tools currently advertised by an MCP server.
+    ///
+    /// Existing rows are updated in place so tool identifiers remain stable.
+    /// Tools no longer advertised by the server are retained but disabled.
+    pub async fn synchronize_tools(
+        &self,
+        server_id: i64,
+        tools: &[NewTool],
+    ) -> Result<Option<Vec<Tool>>, sqlx::Error> {
+        let mut transaction = self.pool.begin().await?;
+
+        let server_exists = sqlx::query_scalar::<_, i64>(
+            r#"
+            SELECT id
+            FROM agentgrid.mcp_servers
+            WHERE id = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(server_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+
+        if server_exists.is_none() {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+
+        sqlx::query(
+            r#"
+            UPDATE agentgrid.tools
+            SET enabled = FALSE
+            WHERE server_id = $1
+            "#,
+        )
+        .bind(server_id)
+        .execute(&mut *transaction)
+        .await?;
+
+        for tool in tools {
+            sqlx::query(
+                r#"
+                INSERT INTO agentgrid.tools (
+                    server_id,
+                    name,
+                    description,
+                    input_schema,
+                    annotations,
+                    enabled
+                )
+                VALUES ($1, $2, $3, $4, $5, TRUE)
+                ON CONFLICT (server_id, name)
+                DO UPDATE SET
+                    description = EXCLUDED.description,
+                    input_schema = EXCLUDED.input_schema,
+                    annotations = EXCLUDED.annotations,
+                    enabled = TRUE
+                "#,
+            )
+            .bind(server_id)
+            .bind(tool.name.trim())
+            .bind(&tool.description)
+            .bind(&tool.input_schema)
+            .bind(&tool.annotations)
+            .execute(&mut *transaction)
+            .await?;
+        }
+
+        let synchronized_tools = sqlx::query_as::<_, Tool>(
+            r#"
+            SELECT
+                id,
+                server_id,
+                name,
+                description,
+                input_schema,
+                annotations,
+                enabled,
+                discovered_at,
+                updated_at
+            FROM agentgrid.tools
+            WHERE server_id = $1
+            ORDER BY id
+            "#,
+        )
+        .bind(server_id)
+        .fetch_all(&mut *transaction)
+        .await?;
+
+        transaction.commit().await?;
+
+        Ok(Some(synchronized_tools))
+    }
+
     /// Lists tools registered for an MCP server.
     pub async fn list_tools_by_server(&self, server_id: i64) -> Result<Vec<Tool>, sqlx::Error> {
         sqlx::query_as::<_, Tool>(

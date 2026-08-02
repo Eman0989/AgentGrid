@@ -80,6 +80,19 @@ impl ApiError {
             },
         }
     }
+
+    /// Converts an MCP gateway failure into a controlled API response.
+    pub(crate) fn mcp_gateway(error: impl Display) -> Self {
+        tracing::error!(%error, "MCP gateway operation failed");
+
+        Self {
+            status: StatusCode::BAD_GATEWAY,
+            body: ErrorResponse {
+                code: "mcp_gateway_error".to_owned(),
+                message: "The MCP server operation could not be completed".to_owned(),
+            },
+        }
+    }
 }
 
 impl IntoResponse for ApiError {

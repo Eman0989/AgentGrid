@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "agentgrid-core",
  "agentgrid-db",
+ "agentgrid-policy",
  "axum",
  "dotenvy",
  "http-body-util",

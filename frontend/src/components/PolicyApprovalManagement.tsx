@@ -19,7 +19,6 @@ import {
   decideExecutionApproval,
   deletePolicy,
   getExecutionApproval,
-  requestExecutionApproval,
   updatePolicy,
   type Approval,
   type CreatePolicyInput,
@@ -169,9 +168,7 @@ export function PolicyApprovalManagement({
   const reviewExecutions = useMemo(
     () =>
       executions.filter(
-        (execution) =>
-          execution.status === "pending" ||
-          execution.status === "awaiting_approval",
+        (execution) => execution.status === "awaiting_approval",
       ),
     [executions],
   );
@@ -294,35 +291,6 @@ export function PolicyApprovalManagement({
         error instanceof Error
           ? error.message
           : "The policy could not be deleted.",
-      );
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleRequestApproval = async (executionId: number) => {
-    clearMessages();
-
-    const actionKey = `request-approval-${executionId}`;
-
-    setBusyAction(actionKey);
-
-    try {
-      const approval = await requestExecutionApproval(executionId);
-
-      setApprovals((current) => ({
-        ...current,
-        [executionId]: approval,
-      }));
-
-      setSuccessMessage(`Execution #${executionId} entered approval review.`);
-
-      await onChanged();
-    } catch (error) {
-      setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : "Approval could not be requested.",
       );
     } finally {
       setBusyAction(null);
@@ -781,19 +749,7 @@ export function PolicyApprovalManagement({
                     </p>
                   </div>
 
-                  {execution.status === "pending" ? (
-                    <button
-                      type="button"
-                      disabled={
-                        busyAction === `request-approval-${execution.id}`
-                      }
-                      onClick={() => void handleRequestApproval(execution.id)}
-                      className="flex h-8 items-center gap-2 border border-[#6B2E1A] bg-[#241108] px-3 font-mono text-[7px] uppercase tracking-[0.12em] text-[#F07434] disabled:opacity-50"
-                    >
-                      <ShieldCheck size={11} />
-                      Request approval
-                    </button>
-                  ) : !approval ? (
+                  {!approval ? (
                     <button
                       type="button"
                       disabled={busyAction === `load-approval-${execution.id}`}

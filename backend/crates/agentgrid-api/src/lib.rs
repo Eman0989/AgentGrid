@@ -8,9 +8,11 @@ use tower_http::trace::TraceLayer;
 
 mod control_plane;
 mod error;
+mod execution;
 
 pub use control_plane::{CreateMcpServerRequest, CreatePolicyRequest, CreateToolRequest};
 pub use error::ErrorResponse;
+pub use execution::{CompleteExecutionRequest, CreateExecutionRequest, FailExecutionRequest};
 
 use error::ApiError;
 
@@ -71,6 +73,7 @@ pub fn app(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/api/v1/status", get(api_status))
         .merge(control_plane::router())
+        .merge(execution::router())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

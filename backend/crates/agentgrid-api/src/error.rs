@@ -57,6 +57,17 @@ impl ApiError {
         }
     }
 
+    /// Returned when a resource cannot perform the requested transition.
+    pub(crate) fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            body: ErrorResponse {
+                code: "conflict".to_owned(),
+                message: message.into(),
+            },
+        }
+    }
+
     /// Converts a database failure into a controlled API response.
     pub(crate) fn database(error: impl Display) -> Self {
         tracing::error!(%error, "control-plane database operation failed");

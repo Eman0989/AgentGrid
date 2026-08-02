@@ -527,6 +527,78 @@ async fn tool_synchronization_preserves_identifiers() -> Result<(), Box<dyn Erro
     }
 }
 
+#[tokio::test]
+#[ignore = "requires the local AgentGrid PostgreSQL database"]
+async fn mcp_server_update_round_trip() -> Result<(), Box<dyn Error>> {
+    let database_url = env::var("DATABASE_URL")?;
+
+    let database = Database::connect(&database_url).await?;
+    database.run_migrations().await?;
+
+    let repository = database.repository();
+
+    let unique_suffix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+
+    let server = repository
+        .create_mcp_server(&NewMcpServer::new(
+            format!("server-update-{unique_suffix}"),
+            "stdio",
+        ))
+        .await?;
+
+    let workflow_result: Result<(), Box<dyn Error>> = async {
+        let updated_name = format!("server-updated-{unique_suffix}");
+
+        let updated_request = NewMcpServer {
+            name: updated_name.clone(),
+            transport: "stdio".to_owned(),
+            configuration: serde_json::json!({
+                "command": "/usr/bin/python3",
+                "args": ["server.py"]
+            }),
+            secret_refs: serde_json::json!(["MCP_API_KEY"]),
+            enabled: false,
+        };
+
+        let updated = repository
+            .update_mcp_server(server.id, &updated_request)
+            .await?
+            .ok_or("updated server was not returned")?;
+
+        assert_eq!(updated.id, server.id);
+        assert_eq!(updated.name, updated_name);
+        assert_eq!(updated.transport, "stdio");
+        assert_eq!(
+            updated.configuration,
+            serde_json::json!({
+                "command": "/usr/bin/python3",
+                "args": ["server.py"]
+            }),
+        );
+        assert_eq!(updated.secret_refs, serde_json::json!(["MCP_API_KEY"]),);
+        assert!(!updated.enabled);
+        assert_eq!(updated.created_at, server.created_at);
+
+        let fetched = repository
+            .get_mcp_server(server.id)
+            .await?
+            .ok_or("updated server was not persisted")?;
+
+        assert_eq!(fetched, updated);
+
+        Ok(())
+    }
+    .await;
+
+    let cleanup_result = cleanup_test_server(database.pool(), server.id).await;
+
+    match (workflow_result, cleanup_result) {
+        (Err(workflow_error), _) => Err(workflow_error),
+        (Ok(()), Err(cleanup_error)) => Err(Box::new(cleanup_error) as Box<dyn Error>),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
 async fn cleanup_test_server(pool: &PgPool, server_id: i64) -> Result<(), sqlx::Error> {
     let mut transaction = pool.begin().await?;
 

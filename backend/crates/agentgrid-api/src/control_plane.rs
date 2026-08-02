@@ -22,7 +22,9 @@ pub(crate) fn router() -> Router<AppState> {
         )
         .route(
             "/api/v1/mcp-servers/{server_id}",
-            get(get_mcp_server).delete(delete_mcp_server),
+            get(get_mcp_server)
+                .patch(update_mcp_server)
+                .delete(delete_mcp_server),
         )
         .route(
             "/api/v1/mcp-servers/{server_id}/tools",
@@ -89,6 +91,87 @@ impl CreateMcpServerRequest {
         server.enabled = self.enabled.unwrap_or(true);
 
         server
+    }
+}
+
+/// Request body used to partially update an MCP server.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateMcpServerRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub transport: Option<String>,
+    #[serde(default)]
+    pub configuration: Option<Value>,
+    #[serde(default)]
+    pub secret_refs: Option<Value>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+impl UpdateMcpServerRequest {
+    fn validate(&self) -> Result<(), ApiError> {
+        if self.name.is_none()
+            && self.transport.is_none()
+            && self.configuration.is_none()
+            && self.secret_refs.is_none()
+            && self.enabled.is_none()
+        {
+            return Err(ApiError::invalid_request(
+                "At least one MCP server field must be provided",
+            ));
+        }
+
+        if let Some(name) = &self.name
+            && name.trim().is_empty()
+        {
+            return Err(ApiError::invalid_request(
+                "MCP server name must not be empty",
+            ));
+        }
+
+        if let Some(transport) = &self.transport
+            && transport.trim().is_empty()
+        {
+            return Err(ApiError::invalid_request(
+                "MCP server transport must not be empty",
+            ));
+        }
+
+        if let Some(configuration) = &self.configuration
+            && !configuration.is_object()
+        {
+            return Err(ApiError::invalid_request(
+                "configuration must be a JSON object",
+            ));
+        }
+
+        if let Some(secret_refs) = &self.secret_refs
+            && !secret_refs.is_array()
+        {
+            return Err(ApiError::invalid_request(
+                "secret_refs must be a JSON array",
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn apply_to(self, server: McpServer) -> NewMcpServer {
+        NewMcpServer {
+            name: self
+                .name
+                .map(|name| name.trim().to_owned())
+                .unwrap_or(server.name),
+            transport: self
+                .transport
+                .map(|transport| transport.trim().to_owned())
+                .unwrap_or(server.transport),
+            configuration: self.configuration.unwrap_or(server.configuration),
+            secret_refs: self.secret_refs.unwrap_or(server.secret_refs),
+            enabled: self.enabled.unwrap_or(server.enabled),
+        }
     }
 }
 
@@ -279,6 +362,32 @@ async fn get_mcp_server(
 
     let server = repository
         .get_mcp_server(server_id)
+        .await
+        .map_err(ApiError::database)?
+        .ok_or_else(|| ApiError::not_found("MCP server", server_id))?;
+
+    Ok(Json(server))
+}
+
+async fn update_mcp_server(
+    State(state): State<AppState>,
+    Path(server_id): Path<i64>,
+    Json(request): Json<UpdateMcpServerRequest>,
+) -> Result<Json<McpServer>, ApiError> {
+    request.validate()?;
+
+    let repository = state.repository()?;
+
+    let existing_server = repository
+        .get_mcp_server(server_id)
+        .await
+        .map_err(ApiError::database)?
+        .ok_or_else(|| ApiError::not_found("MCP server", server_id))?;
+
+    let update = request.apply_to(existing_server);
+
+    let server = repository
+        .update_mcp_server(server_id, &update)
         .await
         .map_err(ApiError::database)?
         .ok_or_else(|| ApiError::not_found("MCP server", server_id))?;

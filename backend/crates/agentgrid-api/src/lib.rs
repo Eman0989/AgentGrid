@@ -231,6 +231,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execution_list_route_requires_database() -> Result<(), Box<dyn std::error::Error>> {
+        let response = app(AppState::without_database())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/executions?limit=20")
+                    .body(Body::empty())?,
+            )
+            .await?;
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE,);
+
+        let body = response.into_body().collect().await?.to_bytes();
+
+        let payload: ErrorResponse = serde_json::from_slice(&body)?;
+
+        assert_eq!(payload.code, "database_unavailable",);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_execution_list_limit_returns_validation_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let response = app(AppState::without_database())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/executions?limit=0")
+                    .body(Body::empty())?,
+            )
+            .await?;
+
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY,);
+
+        let body = response.into_body().collect().await?.to_bytes();
+
+        let payload: ErrorResponse = serde_json::from_slice(&body)?;
+
+        assert_eq!(payload.code, "invalid_request",);
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn unknown_route_returns_not_found() -> Result<(), Box<dyn std::error::Error>> {
         let response = app(AppState::without_database())
             .oneshot(Request::builder().uri("/unknown").body(Body::empty())?)

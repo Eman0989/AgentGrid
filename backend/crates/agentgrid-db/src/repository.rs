@@ -439,6 +439,35 @@ impl ControlPlaneRepository {
         .await
     }
 
+    /// Lists executions from newest to oldest.
+    pub async fn list_executions(&self, limit: i64) -> Result<Vec<Execution>, sqlx::Error> {
+        sqlx::query_as::<_, Execution>(
+            r#"
+            SELECT
+                id,
+                server_id,
+                tool_id,
+                policy_id,
+                status,
+                requested_by,
+                input,
+                output,
+                error_message,
+                requested_at,
+                started_at,
+                completed_at,
+                duration_ms,
+                updated_at
+            FROM agentgrid.executions
+            ORDER BY requested_at DESC, id DESC
+            LIMIT $1
+            "#,
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+    }
+
     /// Creates a pending approval request.
     pub async fn create_approval(&self, approval: &NewApproval) -> Result<Approval, sqlx::Error> {
         sqlx::query_as::<_, Approval>(

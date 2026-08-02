@@ -43,11 +43,29 @@ export type Policy = {
   updated_at: string;
 };
 
+export type Execution = {
+  id: number;
+  server_id: number;
+  tool_id: number;
+  policy_id: number | null;
+  status: string;
+  requested_by: string;
+  input: unknown;
+  output: unknown | null;
+  error_message: string | null;
+  requested_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+  duration_ms: number | null;
+  updated_at: string;
+};
+
 export type DashboardSnapshot = {
   status: ApiStatus;
   servers: McpServer[];
   tools: Tool[];
   policies: Policy[];
+  executions: Execution[];
 };
 
 type ApiErrorBody = {
@@ -88,10 +106,11 @@ async function requestJson<T>(path: string, signal?: AbortSignal): Promise<T> {
 export async function loadDashboardSnapshot(
   signal?: AbortSignal,
 ): Promise<DashboardSnapshot> {
-  const [status, servers, policies] = await Promise.all([
+  const [status, servers, policies, executions] = await Promise.all([
     requestJson<ApiStatus>("/api/v1/status", signal),
     requestJson<McpServer[]>("/api/v1/mcp-servers", signal),
     requestJson<Policy[]>("/api/v1/policies", signal),
+    requestJson<Execution[]>("/api/v1/executions?limit=20", signal),
   ]);
 
   const toolGroups = await Promise.all(
@@ -105,5 +124,6 @@ export async function loadDashboardSnapshot(
     servers,
     tools: toolGroups.flat(),
     policies,
+    executions,
   };
 }

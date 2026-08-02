@@ -41,6 +41,37 @@ async fn repository_round_trip() -> Result<(), Box<dyn Error>> {
             .create_tool(&NewTool::new(server.id, "test_tool"))
             .await?;
 
+        let list_actor = format!("execution-list-test-{unique_suffix}");
+
+        let older_list_execution = repository
+            .create_execution(&NewExecution::pending(
+                server.id,
+                tool.id,
+                list_actor.clone(),
+            ))
+            .await?;
+
+        let newer_list_execution = repository
+            .create_execution(&NewExecution::pending(
+                server.id,
+                tool.id,
+                list_actor.clone(),
+            ))
+            .await?;
+
+        let listed_executions = repository.list_executions(10_000).await?;
+
+        let matching_execution_ids = listed_executions
+            .iter()
+            .filter(|execution| execution.requested_by == list_actor)
+            .map(|execution| execution.id)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            matching_execution_ids,
+            vec![newer_list_execution.id, older_list_execution.id,],
+        );
+
         let policy = NewPolicy {
             name: policy_name.clone(),
             scope_kind: "tool".to_owned(),

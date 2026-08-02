@@ -7,7 +7,7 @@ use agentgrid_mcp::{ToolCallRequest, call_stdio_tool};
 use agentgrid_policy::{PolicyDecision, PolicyRule, PolicyScope, evaluate_policies};
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{get, post},
 };
@@ -19,7 +19,10 @@ use crate::{AppState, error::ApiError};
 /// Creates the versioned execution router.
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/v1/executions", post(create_execution))
+        .route(
+            "/api/v1/executions",
+            get(list_executions).post(create_execution),
+        )
         .route("/api/v1/executions/{execution_id}", get(get_execution))
         .route(
             "/api/v1/executions/{execution_id}/start",
@@ -41,6 +44,28 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/v1/executions/{execution_id}/audit-events",
             get(list_audit_events),
         )
+}
+
+const DEFAULT_EXECUTION_LIST_LIMIT: i64 = 20;
+const MAX_EXECUTION_LIST_LIMIT: i64 = 100;
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+struct ListExecutionsQuery {
+    limit: Option<i64>,
+}
+
+impl ListExecutionsQuery {
+    fn validated_limit(self) -> Result<i64, ApiError> {
+        let limit = self.limit.unwrap_or(DEFAULT_EXECUTION_LIST_LIMIT);
+
+        if !(1..=MAX_EXECUTION_LIST_LIMIT).contains(&limit) {
+            return Err(ApiError::invalid_request(
+                "Execution list limit must be between 1 and 100",
+            ));
+        }
+
+        Ok(limit)
+    }
 }
 
 /// Request body used to create a policy-evaluated execution.
@@ -287,6 +312,21 @@ async fn create_execution(
         .map_err(ApiError::database)?;
 
     Ok((StatusCode::CREATED, Json(resolved.execution)))
+}
+
+async fn list_executions(
+    State(state): State<AppState>,
+    Query(query): Query<ListExecutionsQuery>,
+) -> Result<Json<Vec<Execution>>, ApiError> {
+    let limit = query.validated_limit()?;
+    let repository = state.repository()?;
+
+    let executions = repository
+        .list_executions(limit)
+        .await
+        .map_err(ApiError::database)?;
+
+    Ok(Json(executions))
 }
 
 async fn get_execution(

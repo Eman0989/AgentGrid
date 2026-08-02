@@ -1,5 +1,15 @@
 import { useState, type FormEvent } from "react";
-import { Pencil, Plus, Power, Save, ServerCog, Trash2, X } from "lucide-react";
+import {
+  Pencil,
+  Plus,
+  Power,
+  Save,
+  ServerCog,
+  Trash2,
+  X,
+  RefreshCw,
+  Wrench,
+} from "lucide-react";
 import { motion } from "motion/react";
 
 import {
@@ -8,10 +18,13 @@ import {
   updateMcpServer,
   type CreateMcpServerInput,
   type McpServer,
+  discoverMcpServerTools,
+  type Tool,
 } from "../lib/agentgridApi";
 
 type McpServerManagementProps = {
   servers: McpServer[];
+  tools: Tool[];
   onChanged: () => Promise<void>;
 };
 
@@ -128,8 +141,13 @@ function serverCommand(server: McpServer): string {
     : "No command configured";
 }
 
+function toolsForServer(tools: Tool[], serverId: number): Tool[] {
+  return tools.filter((tool) => tool.server_id === serverId);
+}
+
 export default function McpServerManagement({
   servers,
+  tools,
   onChanged,
 }: McpServerManagementProps) {
   const [formOpen, setFormOpen] = useState(false);
@@ -243,6 +261,37 @@ export default function McpServerManagement({
         mutationError instanceof Error
           ? mutationError.message
           : "The MCP server could not be saved.",
+      );
+    } finally {
+      setBusyTarget(null);
+    }
+  };
+
+  const handleDiscover = async (server: McpServer) => {
+    if (!server.enabled) {
+      setError("Enable this MCP server before discovering tools.");
+      return;
+    }
+
+    setError(null);
+    setMessage(null);
+    setBusyTarget(`discover-${server.id}`);
+
+    try {
+      const discoveredTools = await discoverMcpServerTools(server.id);
+
+      await onChanged();
+
+      setMessage(
+        discoveredTools.length === 1
+          ? `Discovered 1 tool from ${server.name}.`
+          : `Discovered ${discoveredTools.length} tools from ${server.name}.`,
+      );
+    } catch (discoveryError) {
+      setError(
+        discoveryError instanceof Error
+          ? discoveryError.message
+          : "Tool discovery failed.",
       );
     } finally {
       setBusyTarget(null);
@@ -637,10 +686,58 @@ export default function McpServerManagement({
                   <p className="mt-2 font-mono text-[7px] uppercase tracking-[0.12em] text-[#554D48]">
                     {server.transport} · Server #{server.id}
                   </p>
+
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    {toolsForServer(tools, server.id).length === 0 ? (
+                      <span className="border border-[#2D211C] bg-[#100C0A] px-2 py-1 font-mono text-[6px] uppercase tracking-[0.12em] text-[#5E554F]">
+                        No tools discovered
+                      </span>
+                    ) : (
+                      toolsForServer(tools, server.id).map((tool) => (
+                        <span
+                          key={tool.id}
+                          title={tool.description ?? tool.name}
+                          className={`flex items-center gap-1.5 border px-2 py-1 font-mono text-[6px] tracking-[0.08em] ${
+                            tool.enabled
+                              ? "border-[#344A38] bg-[#101A13] text-[#85A88C]"
+                              : "border-[#332823] bg-[#120E0C] text-[#6A605A]"
+                          }`}
+                        >
+                          <Wrench size={8} />
+                          {tool.name}
+                        </span>
+                      ))
+                    )}
+                  </div>
                 </div>
               </div>
 
               <div className="flex flex-wrap gap-2 sm:justify-end">
+                <button
+                  type="button"
+                  disabled={isBusy || !server.enabled}
+                  title={
+                    server.enabled
+                      ? "Discover and synchronize tools"
+                      : "Enable this server before discovering tools"
+                  }
+                  onClick={() => void handleDiscover(server)}
+                  className="flex items-center gap-1.5 border border-[#5A301E] bg-[#1A0E08] px-3 py-2 font-mono text-[7px] uppercase tracking-[0.12em] text-[#D96731] transition-colors hover:bg-[#281209] hover:text-[#F08046] disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <RefreshCw
+                    size={11}
+                    className={
+                      busyTarget === `discover-${server.id}`
+                        ? "animate-spin"
+                        : undefined
+                    }
+                  />
+
+                  {busyTarget === `discover-${server.id}`
+                    ? "Discovering"
+                    : "Discover tools"}
+                </button>
+
                 <button
                   type="button"
                   disabled={isBusy}

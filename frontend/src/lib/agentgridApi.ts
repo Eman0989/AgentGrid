@@ -161,6 +161,14 @@ export async function deleteMcpServer(serverId: number): Promise<void> {
   });
 }
 
+export async function discoverMcpServerTools(
+  serverId: number,
+): Promise<Tool[]> {
+  return requestJson<Tool[]>(`/api/v1/mcp-servers/${serverId}/discover-tools`, {
+    method: "POST",
+  });
+}
+
 export async function loadDashboardSnapshot(
   signal?: AbortSignal,
 ): Promise<DashboardSnapshot> {

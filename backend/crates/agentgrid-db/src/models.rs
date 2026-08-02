@@ -238,6 +238,43 @@ impl NewAuditEvent {
     }
 }
 
+/// A final human or automated approval decision.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Approved,
+    Rejected,
+}
+
+impl ApprovalDecision {
+    /// Returns the database representation of the decision.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+        }
+    }
+
+    /// Returns the execution state produced by the decision.
+    #[must_use]
+    pub const fn execution_status(self) -> &'static str {
+        match self {
+            Self::Approved => "pending",
+            Self::Rejected => "denied",
+        }
+    }
+
+    /// Returns the audit-event type for the decision.
+    #[must_use]
+    pub const fn audit_event_type(self) -> &'static str {
+        match self {
+            Self::Approved => "approval.approved",
+            Self::Rejected => "approval.rejected",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{NewApproval, NewAuditEvent, NewExecution, NewMcpServer, NewPolicy, NewTool};

@@ -6,8 +6,8 @@ mod models;
 mod repository;
 
 pub use models::{
-    Approval, AuditEvent, Execution, McpServer, NewApproval, NewAuditEvent, NewExecution,
-    NewMcpServer, NewPolicy, NewTool, Policy, Tool,
+    Approval, ApprovalDecision, AuditEvent, Execution, McpServer, NewApproval, NewAuditEvent,
+    NewExecution, NewMcpServer, NewPolicy, NewTool, Policy, Tool,
 };
 pub use repository::ControlPlaneRepository;
 

@@ -416,3 +416,430 @@ impl ControlPlaneRepository {
         .await
     }
 }
+
+impl ControlPlaneRepository {
+    /// Moves a pending execution into approval review.
+    ///
+    /// The execution update, approval creation, and audit event are committed
+    /// atomically.
+    pub async fn request_approval(
+        &self,
+        request: &NewApproval,
+    ) -> Result<Option<Approval>, sqlx::Error> {
+        let mut transaction = self.pool.begin().await?;
+
+        let execution = sqlx::query_as::<_, Execution>(
+            r#"
+            UPDATE agentgrid.executions
+            SET status = 'awaiting_approval'
+            WHERE id = $1
+              AND status = 'pending'
+            RETURNING
+                id,
+                server_id,
+                tool_id,
+                policy_id,
+                status,
+                requested_by,
+                input,
+                output,
+                error_message,
+                requested_at,
+                started_at,
+                completed_at,
+                duration_ms,
+                updated_at
+            "#,
+        )
+        .bind(request.execution_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+
+        let Some(execution) = execution else {
+            transaction.rollback().await?;
+            return Ok(None);
+        };
+
+        let approval = sqlx::query_as::<_, Approval>(
+            r#"
+            INSERT INTO agentgrid.approvals (
+                execution_id,
+                expires_at
+            )
+            VALUES ($1, $2)
+            RETURNING
+                id,
+                execution_id,
+                status,
+                requested_at,
+                decided_at,
+                decided_by,
+                decision_reason,
+                expires_at,
+                updated_at
+            "#,
+        )
+        .bind(request.execution_id)
+        .bind(request.expires_at)
+        .fetch_one(&mut *transaction)
+        .await?;
+
+        let details = serde_json::json!({
+            "approval_id": approval.id,
+            "expires_at": approval.expires_at.as_ref(),
+        });
+
+        sqlx::query(
+            r#"
+            INSERT INTO agentgrid.audit_events (
+                execution_id,
+                actor,
+                event_type,
+                details
+            )
+            VALUES ($1, $2, 'approval.requested', $3)
+            "#,
+        )
+        .bind(execution.id)
+        .bind(&execution.requested_by)
+        .bind(details)
+        .execute(&mut *transaction)
+        .await?;
+
+        transaction.commit().await?;
+
+        Ok(Some(approval))
+    }
+
+    /// Applies an approval or rejection decision atomically.
+    pub async fn decide_approval(
+        &self,
+        execution_id: i64,
+        decision: crate::ApprovalDecision,
+        decided_by: &str,
+        decision_reason: Option<&str>,
+    ) -> Result<Option<Approval>, sqlx::Error> {
+        let mut transaction = self.pool.begin().await?;
+
+        let approval = sqlx::query_as::<_, Approval>(
+            r#"
+            UPDATE agentgrid.approvals
+            SET
+                status = $2,
+                decided_at = NOW(),
+                decided_by = $3,
+                decision_reason = $4
+            WHERE execution_id = $1
+              AND status = 'pending'
+            RETURNING
+                id,
+                execution_id,
+                status,
+                requested_at,
+                decided_at,
+                decided_by,
+                decision_reason,
+                expires_at,
+                updated_at
+            "#,
+        )
+        .bind(execution_id)
+        .bind(decision.as_str())
+        .bind(decided_by)
+        .bind(decision_reason)
+        .fetch_optional(&mut *transaction)
+        .await?;
+
+        let Some(approval) = approval else {
+            transaction.rollback().await?;
+            return Ok(None);
+        };
+
+        let execution_update = sqlx::query(
+            r#"
+            UPDATE agentgrid.executions
+            SET
+                status = $2,
+                completed_at = CASE
+                    WHEN $2 = 'denied' THEN NOW()
+                    ELSE NULL
+                END,
+                error_message = CASE
+                    WHEN $2 = 'denied'
+                    THEN COALESCE(
+                        $3,
+                        'Execution rejected during approval'
+                    )
+                    ELSE NULL
+                END
+            WHERE id = $1
+              AND status = 'awaiting_approval'
+            "#,
+        )
+        .bind(execution_id)
+        .bind(decision.execution_status())
+        .bind(decision_reason)
+        .execute(&mut *transaction)
+        .await?;
+
+        if execution_update.rows_affected() != 1 {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+
+        let details = serde_json::json!({
+            "approval_id": approval.id,
+            "decision": decision.as_str(),
+            "reason": decision_reason,
+        });
+
+        sqlx::query(
+            r#"
+            INSERT INTO agentgrid.audit_events (
+                execution_id,
+                actor,
+                event_type,
+                details
+            )
+            VALUES ($1, $2, $3, $4)
+            "#,
+        )
+        .bind(execution_id)
+        .bind(decided_by)
+        .bind(decision.audit_event_type())
+        .bind(details)
+        .execute(&mut *transaction)
+        .await?;
+
+        transaction.commit().await?;
+
+        Ok(Some(approval))
+    }
+
+    /// Starts an approved or otherwise pending execution.
+    pub async fn start_execution(
+        &self,
+        execution_id: i64,
+    ) -> Result<Option<Execution>, sqlx::Error> {
+        let mut transaction = self.pool.begin().await?;
+
+        let execution = sqlx::query_as::<_, Execution>(
+            r#"
+            UPDATE agentgrid.executions
+            SET
+                status = 'running',
+                started_at = COALESCE(started_at, NOW()),
+                completed_at = NULL,
+                error_message = NULL
+            WHERE id = $1
+              AND status = 'pending'
+            RETURNING
+                id,
+                server_id,
+                tool_id,
+                policy_id,
+                status,
+                requested_by,
+                input,
+                output,
+                error_message,
+                requested_at,
+                started_at,
+                completed_at,
+                duration_ms,
+                updated_at
+            "#,
+        )
+        .bind(execution_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+
+        let Some(execution) = execution else {
+            transaction.rollback().await?;
+            return Ok(None);
+        };
+
+        sqlx::query(
+            r#"
+            INSERT INTO agentgrid.audit_events (
+                execution_id,
+                actor,
+                event_type,
+                details
+            )
+            VALUES (
+                $1,
+                'system',
+                'execution.started',
+                '{"status":"running"}'::jsonb
+            )
+            "#,
+        )
+        .bind(execution_id)
+        .execute(&mut *transaction)
+        .await?;
+
+        transaction.commit().await?;
+
+        Ok(Some(execution))
+    }
+
+    /// Marks a running execution as successful.
+    pub async fn complete_execution(
+        &self,
+        execution_id: i64,
+        output: &serde_json::Value,
+    ) -> Result<Option<Execution>, sqlx::Error> {
+        let mut transaction = self.pool.begin().await?;
+
+        let execution = sqlx::query_as::<_, Execution>(
+            r#"
+            UPDATE agentgrid.executions
+            SET
+                status = 'succeeded',
+                output = $2,
+                error_message = NULL,
+                completed_at = NOW(),
+                duration_ms = GREATEST(
+                    0,
+                    (
+                        EXTRACT(
+                            EPOCH FROM (NOW() - started_at)
+                        ) * 1000
+                    )::BIGINT
+                )
+            WHERE id = $1
+              AND status = 'running'
+              AND started_at IS NOT NULL
+            RETURNING
+                id,
+                server_id,
+                tool_id,
+                policy_id,
+                status,
+                requested_by,
+                input,
+                output,
+                error_message,
+                requested_at,
+                started_at,
+                completed_at,
+                duration_ms,
+                updated_at
+            "#,
+        )
+        .bind(execution_id)
+        .bind(output)
+        .fetch_optional(&mut *transaction)
+        .await?;
+
+        let Some(execution) = execution else {
+            transaction.rollback().await?;
+            return Ok(None);
+        };
+
+        sqlx::query(
+            r#"
+            INSERT INTO agentgrid.audit_events (
+                execution_id,
+                actor,
+                event_type,
+                details
+            )
+            VALUES (
+                $1,
+                'system',
+                'execution.succeeded',
+                '{"status":"succeeded"}'::jsonb
+            )
+            "#,
+        )
+        .bind(execution_id)
+        .execute(&mut *transaction)
+        .await?;
+
+        transaction.commit().await?;
+
+        Ok(Some(execution))
+    }
+
+    /// Marks a running execution as failed.
+    pub async fn fail_execution(
+        &self,
+        execution_id: i64,
+        error_message: &str,
+    ) -> Result<Option<Execution>, sqlx::Error> {
+        let mut transaction = self.pool.begin().await?;
+
+        let execution = sqlx::query_as::<_, Execution>(
+            r#"
+            UPDATE agentgrid.executions
+            SET
+                status = 'failed',
+                output = NULL,
+                error_message = $2,
+                completed_at = NOW(),
+                duration_ms = GREATEST(
+                    0,
+                    (
+                        EXTRACT(
+                            EPOCH FROM (NOW() - started_at)
+                        ) * 1000
+                    )::BIGINT
+                )
+            WHERE id = $1
+              AND status = 'running'
+              AND started_at IS NOT NULL
+            RETURNING
+                id,
+                server_id,
+                tool_id,
+                policy_id,
+                status,
+                requested_by,
+                input,
+                output,
+                error_message,
+                requested_at,
+                started_at,
+                completed_at,
+                duration_ms,
+                updated_at
+            "#,
+        )
+        .bind(execution_id)
+        .bind(error_message)
+        .fetch_optional(&mut *transaction)
+        .await?;
+
+        let Some(execution) = execution else {
+            transaction.rollback().await?;
+            return Ok(None);
+        };
+
+        let details = serde_json::json!({
+            "status": "failed",
+            "error": error_message,
+        });
+
+        sqlx::query(
+            r#"
+            INSERT INTO agentgrid.audit_events (
+                execution_id,
+                actor,
+                event_type,
+                details
+            )
+            VALUES ($1, 'system', 'execution.failed', $2)
+            "#,
+        )
+        .bind(execution_id)
+        .bind(details)
+        .execute(&mut *transaction)
+        .await?;
+
+        transaction.commit().await?;
+
+        Ok(Some(execution))
+    }
+}

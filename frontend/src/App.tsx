@@ -33,7 +33,6 @@ import {
   ChevronRight,
   Clock3,
   Database,
-  Gauge,
   LayoutDashboard,
   MoreHorizontal,
   Network,
@@ -2954,36 +2953,106 @@ function LogoMergeTransition({
   )
 }
 
-const recentExecutions = [
-  {
-    tool: 'get_forecast',
-    agent: 'travel-planner',
-    status: 'Succeeded',
-    duration: '184 ms',
-    time: 'Just now',
-  },
-  {
-    tool: 'search_documents',
-    agent: 'research-agent',
-    status: 'Succeeded',
-    duration: '226 ms',
-    time: '2 min ago',
-  },
-  {
-    tool: 'update_record',
-    agent: 'crm-assistant',
-    status: 'Approval',
-    duration: 'Waiting',
-    time: '4 min ago',
-  },
-  {
-    tool: 'export_customer_data',
-    agent: 'support-copilot',
-    status: 'Denied',
-    duration: '61 ms',
-    time: '8 min ago',
-  },
-]
+type DashboardExecution =
+  DashboardSnapshot['executions'][number]
+
+function formatExecutionStatus(status: string) {
+  if (status === 'awaiting_approval') {
+    return 'Approval'
+  }
+
+  return status
+    .split('_')
+    .map((word) =>
+      word.length === 0
+        ? word
+        : `${word[0].toUpperCase()}${word.slice(1)}`,
+    )
+    .join(' ')
+}
+
+function formatExecutionDuration(
+  execution: DashboardExecution,
+) {
+  if (execution.duration_ms !== null) {
+    return `${execution.duration_ms} ms`
+  }
+
+  if (execution.status === 'awaiting_approval') {
+    return 'Waiting'
+  }
+
+  if (execution.status === 'running') {
+    return 'Running'
+  }
+
+  return '—'
+}
+
+function formatExecutionTime(value: string) {
+  const timestamp = Date.parse(value)
+
+  if (Number.isNaN(timestamp)) {
+    return 'Unknown'
+  }
+
+  const differenceSeconds = Math.round(
+    (timestamp - Date.now()) / 1000,
+  )
+
+  const absoluteSeconds = Math.abs(
+    differenceSeconds,
+  )
+
+  if (absoluteSeconds < 60) {
+    return 'Just now'
+  }
+
+  const relativeTime = new Intl.RelativeTimeFormat(
+    'en',
+    {
+      numeric: 'auto',
+    },
+  )
+
+  if (absoluteSeconds < 3600) {
+    return relativeTime.format(
+      Math.round(differenceSeconds / 60),
+      'minute',
+    )
+  }
+
+  if (absoluteSeconds < 86400) {
+    return relativeTime.format(
+      Math.round(differenceSeconds / 3600),
+      'hour',
+    )
+  }
+
+  return relativeTime.format(
+    Math.round(differenceSeconds / 86400),
+    'day',
+  )
+}
+
+function executionStatusClass(status: string) {
+  if (status === 'succeeded') {
+    return 'text-[#C96B42]'
+  }
+
+  if (status === 'awaiting_approval') {
+    return 'text-[#B9A88D]'
+  }
+
+  if (
+    status === 'running' ||
+    status === 'pending'
+  ) {
+    return 'text-[#C58B62]'
+  }
+
+  return 'text-[#8C4B42]'
+}
 
 function AgentGridLogo({ compact = false }: { compact?: boolean }) {
   return (
@@ -3052,6 +3121,43 @@ function DashboardScreen() {
   const activePolicies =
     dashboardSnapshot?.policies.filter((policy) => policy.enabled).length ?? 0;
 
+  const succeededExecutions =
+    dashboardSnapshot?.executions.filter(
+      (execution) =>
+        execution.status === 'succeeded',
+    ).length ?? 0
+
+  const recentExecutions = useMemo(() => {
+    const toolsById = new Map(
+      (dashboardSnapshot?.tools ?? []).map(
+        (tool) => [tool.id, tool.name] as const,
+      ),
+    )
+
+    return (
+      dashboardSnapshot?.executions ?? []
+    )
+      .slice(0, 5)
+      .map((execution) => ({
+        id: execution.id,
+        tool:
+          toolsById.get(execution.tool_id) ??
+          `Tool #${execution.tool_id}`,
+        agent: execution.requested_by,
+        status: formatExecutionStatus(
+          execution.status,
+        ),
+        statusClass: executionStatusClass(
+          execution.status,
+        ),
+        duration:
+          formatExecutionDuration(execution),
+        time: formatExecutionTime(
+          execution.requested_at,
+        ),
+      }))
+  }, [dashboardSnapshot])
+
   const isOperational =
     dashboardSnapshot?.status.status === "operational" &&
     dashboardSnapshot.status.accepting_requests &&
@@ -3092,20 +3198,21 @@ function DashboardScreen() {
         icon: ShieldCheck,
       },
       {
-        label: "API status",
-        value: dashboardError
-          ? "Offline"
+        label: "Recent executions",
+        value: dashboardSnapshot
+          ? String(
+              dashboardSnapshot.executions.length,
+            )
+          : "—",
+        detail: dashboardError
+          ? "Connection unavailable"
           : dashboardSnapshot
-            ? isOperational
-              ? "Operational"
-              : "Degraded"
-            : "Loading",
-        detail: dashboardSnapshot
-          ? `Database ${dashboardSnapshot.status.database}`
-          : dashboardError
-            ? "Check backend connection"
-            : "Checking control plane",
-        icon: Gauge,
+            ? dashboardSnapshot.executions
+                .length === 0
+              ? "No execution records yet"
+              : `${succeededExecutions} succeeded`
+            : "Loading live data",
+        icon: Activity,
       },
     ],
     [
@@ -3114,7 +3221,7 @@ function DashboardScreen() {
       dashboardSnapshot,
       enabledServers,
       enabledTools,
-      isOperational,
+      succeededExecutions,
     ],
   );
 
@@ -3523,16 +3630,22 @@ function DashboardScreen() {
                 <div className="min-w-[720px]">
                   <div className="grid grid-cols-[1.25fr_1fr_0.8fr_0.7fr_0.7fr_24px] border-b border-[#211610] px-5 py-3 font-mono text-[7px] uppercase tracking-[0.14em] text-[#554D48]">
                     <span>Tool</span>
-                    <span>Agent</span>
+                    <span>Requested by</span>
                     <span>Status</span>
                     <span>Duration</span>
                     <span>Time</span>
                     <span />
                   </div>
 
+                  {recentExecutions.length === 0 && (
+                    <div className="border-b border-[#211610] px-5 py-8 text-center font-mono text-[8px] uppercase tracking-[0.14em] text-[#5E5651]">
+                      No executions yet
+                    </div>
+                  )}
+
                   {recentExecutions.map((execution, index) => (
                     <motion.div
-                      key={`${execution.tool}-${execution.time}`}
+                      key={execution.id}
                       initial={{ opacity: 0, x: -8 }}
                       animate={{ opacity: 1, x: 0 }}
                       transition={{ delay: 0.98 + index * 0.07 }}
@@ -3550,13 +3663,7 @@ function DashboardScreen() {
                         {execution.agent}
                       </span>
                       <span
-                        className={`font-mono text-[7px] uppercase tracking-[0.12em] ${
-                          execution.status === "Succeeded"
-                            ? "text-[#C96B42]"
-                            : execution.status === "Approval"
-                              ? "text-[#B9A88D]"
-                              : "text-[#8C4B42]"
-                        }`}
+                        className={`font-mono text-[7px] uppercase tracking-[0.12em] ${execution.statusClass}`}
                       >
                         {execution.status}
                       </span>

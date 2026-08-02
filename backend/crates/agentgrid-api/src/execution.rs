@@ -169,6 +169,35 @@ fn normalize_policy(policy: &Policy) -> Result<PolicyRule, ApiError> {
     })
 }
 
+fn validate_tool_input(schema: &Value, input: &Value) -> Result<(), ApiError> {
+    jsonschema::meta::validate(schema).map_err(|error| {
+        tracing::error!(
+            %error,
+            "stored MCP tool input schema is invalid"
+        );
+
+        ApiError::conflict("The selected tool has an invalid input schema")
+    })?;
+
+    let validator = jsonschema::validator_for(schema).map_err(|error| {
+        tracing::error!(
+            %error,
+            "MCP tool input schema could not be compiled"
+        );
+
+        ApiError::conflict("The selected tool has an invalid input schema")
+    })?;
+
+    validator.validate(input).map_err(|error| {
+        tracing::debug!(
+            %error,
+            "execution input failed tool schema validation"
+        );
+
+        ApiError::invalid_request("Execution input does not match the selected tool's input schema")
+    })
+}
+
 async fn load_execution(
     repository: &ControlPlaneRepository,
     execution_id: i64,
@@ -211,6 +240,12 @@ async fn create_execution(
     if !tool.enabled {
         return Err(ApiError::conflict("The selected tool is disabled"));
     }
+
+    let default_input = Value::Object(Default::default());
+
+    let input = request.input.as_ref().unwrap_or(&default_input);
+
+    validate_tool_input(&tool.input_schema, input)?;
 
     let active_policies = repository
         .list_active_policies()
@@ -325,6 +360,8 @@ async fn dispatch_execution(
         return Err(ApiError::conflict("The execution's tool is disabled"));
     }
 
+    validate_tool_input(&tool.input_schema, &execution.input)?;
+
     let tool_call = ToolCallRequest::new(tool.name.clone(), &execution.input)
         .map_err(|error| ApiError::invalid_request(error.to_string()))?;
 
@@ -421,6 +458,137 @@ async fn list_audit_events(
         .map_err(ApiError::database)?;
 
     Ok(Json(events))
+}
+
+#[cfg(test)]
+mod tool_input_validation_tests {
+    use super::validate_tool_input;
+    use axum::{http::StatusCode, response::IntoResponse};
+    use serde_json::json;
+
+    #[test]
+    fn valid_tool_input_matches_schema() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "city": {
+                    "type": "string"
+                },
+                "days": {
+                    "type": "integer",
+                    "minimum": 1
+                }
+            },
+            "required": ["city"],
+            "additionalProperties": false
+        });
+
+        let input = json!({
+            "city": "Warsaw",
+            "days": 3
+        });
+
+        assert!(validate_tool_input(&schema, &input).is_ok());
+    }
+
+    #[test]
+    fn missing_required_argument_is_rejected() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "city": {
+                    "type": "string"
+                }
+            },
+            "required": ["city"]
+        });
+
+        let result = validate_tool_input(&schema, &json!({}));
+
+        let Err(error) = result else {
+            panic!("missing required argument was accepted");
+        };
+
+        assert_eq!(
+            error.into_response().status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        );
+    }
+
+    #[test]
+    fn argument_with_wrong_type_is_rejected() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "days": {
+                    "type": "integer"
+                }
+            },
+            "required": ["days"]
+        });
+
+        let result = validate_tool_input(
+            &schema,
+            &json!({
+                "days": "three"
+            }),
+        );
+
+        let Err(error) = result else {
+            panic!("incorrect argument type was accepted");
+        };
+
+        assert_eq!(
+            error.into_response().status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        );
+    }
+
+    #[test]
+    fn forbidden_additional_argument_is_rejected() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "city": {
+                    "type": "string"
+                }
+            },
+            "required": ["city"],
+            "additionalProperties": false
+        });
+
+        let result = validate_tool_input(
+            &schema,
+            &json!({
+                "city": "Warsaw",
+                "unexpected": true
+            }),
+        );
+
+        let Err(error) = result else {
+            panic!("forbidden additional argument was accepted");
+        };
+
+        assert_eq!(
+            error.into_response().status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        );
+    }
+
+    #[test]
+    fn invalid_tool_schema_blocks_execution() {
+        let schema = json!({
+            "type": "not-a-valid-json-schema-type"
+        });
+
+        let result = validate_tool_input(&schema, &json!({}));
+
+        let Err(error) = result else {
+            panic!("invalid tool schema was accepted");
+        };
+
+        assert_eq!(error.into_response().status(), StatusCode::CONFLICT,);
+    }
 }
 
 #[cfg(test)]

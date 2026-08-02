@@ -46,6 +46,10 @@ import {
 import * as THREE from 'three'
 
 import SplashOverlay from './components/SplashOverlay'
+import {
+  loadDashboardSnapshot,
+  type DashboardSnapshot,
+} from './lib/agentgridApi'
 
 type Position = [number, number, number]
 
@@ -2950,33 +2954,6 @@ function LogoMergeTransition({
   )
 }
 
-const dashboardStats = [
-  {
-    label: 'Connected agents',
-    value: '24',
-    detail: '+3 this week',
-    icon: Bot,
-  },
-  {
-    label: 'Tool executions',
-    value: '1,284',
-    detail: '98.7% successful',
-    icon: Workflow,
-  },
-  {
-    label: 'Policy decisions',
-    value: '3,906',
-    detail: '142 blocked',
-    icon: ShieldCheck,
-  },
-  {
-    label: 'Median latency',
-    value: '184 ms',
-    detail: '12 ms faster',
-    icon: Gauge,
-  },
-]
-
 const recentExecutions = [
   {
     tool: 'get_forecast',
@@ -3028,16 +3005,179 @@ function AgentGridLogo({ compact = false }: { compact?: boolean }) {
 }
 
 function DashboardScreen() {
+  const [dashboardSnapshot, setDashboardSnapshot] =
+    useState<DashboardSnapshot | null>(null);
+
+  const [dashboardError, setDashboardError] = useState<string | null>(null);
+
+  const [dashboardUpdatedAt, setDashboardUpdatedAt] = useState<Date | null>(
+    null,
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+
+    void loadDashboardSnapshot(controller.signal)
+      .then((snapshot) => {
+        if (controller.signal.aborted) {
+          return;
+        }
+
+        setDashboardSnapshot(snapshot);
+        setDashboardUpdatedAt(new Date());
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) {
+          return;
+        }
+
+        setDashboardError(
+          error instanceof Error
+            ? error.message
+            : "Unable to load AgentGrid dashboard data",
+        );
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, []);
+
+  const enabledServers =
+    dashboardSnapshot?.servers.filter((server) => server.enabled).length ?? 0;
+
+  const enabledTools =
+    dashboardSnapshot?.tools.filter((tool) => tool.enabled).length ?? 0;
+
+  const activePolicies =
+    dashboardSnapshot?.policies.filter((policy) => policy.enabled).length ?? 0;
+
+  const isOperational =
+    dashboardSnapshot?.status.status === "operational" &&
+    dashboardSnapshot.status.accepting_requests &&
+    dashboardSnapshot.status.database === "connected";
+
+  const dashboardStats = useMemo(
+    () => [
+      {
+        label: "MCP servers",
+        value: dashboardSnapshot
+          ? String(dashboardSnapshot.servers.length)
+          : "—",
+        detail: dashboardError
+          ? "Connection unavailable"
+          : dashboardSnapshot
+            ? `${enabledServers} enabled`
+            : "Loading live data",
+        icon: ServerCog,
+      },
+      {
+        label: "Discovered tools",
+        value: dashboardSnapshot ? String(dashboardSnapshot.tools.length) : "—",
+        detail: dashboardError
+          ? "Connection unavailable"
+          : dashboardSnapshot
+            ? `${enabledTools} enabled`
+            : "Loading live data",
+        icon: Bot,
+      },
+      {
+        label: "Active policies",
+        value: dashboardSnapshot ? String(activePolicies) : "—",
+        detail: dashboardError
+          ? "Connection unavailable"
+          : dashboardSnapshot
+            ? `${dashboardSnapshot.policies.length} configured`
+            : "Loading live data",
+        icon: ShieldCheck,
+      },
+      {
+        label: "API status",
+        value: dashboardError
+          ? "Offline"
+          : dashboardSnapshot
+            ? isOperational
+              ? "Operational"
+              : "Degraded"
+            : "Loading",
+        detail: dashboardSnapshot
+          ? `Database ${dashboardSnapshot.status.database}`
+          : dashboardError
+            ? "Check backend connection"
+            : "Checking control plane",
+        icon: Gauge,
+      },
+    ],
+    [
+      activePolicies,
+      dashboardError,
+      dashboardSnapshot,
+      enabledServers,
+      enabledTools,
+      isOperational,
+    ],
+  );
+
+  const networkHealthRows: Array<[string, string, number]> = useMemo(() => {
+    const serverTotal = dashboardSnapshot?.servers.length ?? 0;
+
+    const toolTotal = dashboardSnapshot?.tools.length ?? 0;
+
+    const serverPercent =
+      serverTotal === 0 ? 0 : Math.round((enabledServers / serverTotal) * 100);
+
+    const toolPercent =
+      toolTotal === 0 ? 0 : Math.round((enabledTools / toolTotal) * 100);
+
+    return [
+      ["MCP servers", `${enabledServers} / ${serverTotal}`, serverPercent],
+      ["Discovered tools", `${enabledTools} / ${toolTotal}`, toolPercent],
+      [
+        "Policy engine",
+        isOperational ? "Healthy" : "Unavailable",
+        isOperational ? 100 : 0,
+      ],
+      [
+        "Database",
+        dashboardSnapshot ? dashboardSnapshot.status.database : "Unknown",
+        dashboardSnapshot?.status.database === "connected" ? 100 : 0,
+      ],
+    ];
+  }, [dashboardSnapshot, enabledServers, enabledTools, isOperational]);
+
+  const systemStatusTitle = dashboardError
+    ? "Control plane unavailable"
+    : dashboardSnapshot
+      ? isOperational
+        ? "{systemStatusTitle}"
+        : "Control plane degraded"
+      : "Checking control plane";
+
+  const systemStatusDetail = dashboardError
+    ? "Backend connection unavailable"
+    : dashboardSnapshot
+      ? `${enabledServers} servers · ${enabledTools} tools`
+      : "Loading live status";
+
+  const updatedLabel = dashboardError
+    ? "Live data unavailable"
+    : dashboardUpdatedAt
+      ? `Updated ${dashboardUpdatedAt.toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit",
+        })}`
+      : "Loading live data";
+
   return (
     <motion.div
       initial={{
         opacity: 0,
-        filter: 'blur(18px)',
+        filter: "blur(18px)",
         scale: 1.025,
       }}
       animate={{
         opacity: 1,
-        filter: 'blur(0px)',
+        filter: "blur(0px)",
         scale: 1,
       }}
       transition={{
@@ -3055,32 +3195,32 @@ function DashboardScreen() {
           <div className="mt-10 space-y-1">
             {[
               {
-                label: 'Overview',
+                label: "Overview",
                 icon: LayoutDashboard,
                 active: true,
               },
               {
-                label: 'Agents',
+                label: "Agents",
                 icon: Bot,
               },
               {
-                label: 'Executions',
+                label: "Executions",
                 icon: Workflow,
               },
               {
-                label: 'Policies',
+                label: "Policies",
                 icon: ShieldCheck,
               },
               {
-                label: 'MCP servers',
+                label: "MCP servers",
                 icon: ServerCog,
               },
               {
-                label: 'Audit log',
+                label: "Audit log",
                 icon: Database,
               },
             ].map((item, index) => {
-              const Icon = item.icon
+              const Icon = item.icon;
 
               return (
                 <motion.button
@@ -3094,14 +3234,14 @@ function DashboardScreen() {
                   type="button"
                   className={`flex w-full items-center gap-3 px-3 py-2.5 text-left font-mono text-[9px] uppercase tracking-[0.14em] transition-colors ${
                     item.active
-                      ? 'border border-[#5F2A18] bg-[#27130B] text-[#F07635]'
-                      : 'border border-transparent text-[#786E67] hover:bg-[#110C09] hover:text-[#C5B9AF]'
+                      ? "border border-[#5F2A18] bg-[#27130B] text-[#F07635]"
+                      : "border border-transparent text-[#786E67] hover:bg-[#110C09] hover:text-[#C5B9AF]"
                   }`}
                 >
                   <Icon size={14} strokeWidth={1.7} />
                   {item.label}
                 </motion.button>
-              )
+              );
             })}
           </div>
 
@@ -3113,10 +3253,10 @@ function DashboardScreen() {
               <span className="h-1.5 w-1.5 bg-[#E05A1B] shadow-[0_0_10px_rgba(224,90,27,0.65)]" />
             </div>
             <p className="mt-3 font-display text-sm text-[#D8CCC2]">
-              Control plane healthy
+              {systemStatusTitle}
             </p>
             <p className="mt-1 font-mono text-[8px] uppercase tracking-[0.13em] text-[#5F554F]">
-              12 services operational
+              {systemStatusDetail}
             </p>
           </div>
         </aside>
@@ -3181,13 +3321,13 @@ function DashboardScreen() {
 
               <div className="flex items-center gap-2 border border-[#2D1C15] bg-[#0B0806] px-3 py-2 font-mono text-[8px] uppercase tracking-[0.14em] text-[#82766E]">
                 <Clock3 size={12} />
-                Updated just now
+                {updatedLabel}
               </div>
             </motion.section>
 
             <section className="mt-7 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
               {dashboardStats.map((stat, index) => {
-                const Icon = stat.icon
+                const Icon = stat.icon;
 
                 return (
                   <motion.article
@@ -3218,7 +3358,7 @@ function DashboardScreen() {
                       {stat.detail}
                     </p>
                   </motion.article>
-                )
+                );
               })}
             </section>
 
@@ -3265,8 +3405,16 @@ function DashboardScreen() {
                         x2="0"
                         y2="1"
                       >
-                        <stop offset="0%" stopColor="#B7410E" stopOpacity="0.32" />
-                        <stop offset="100%" stopColor="#B7410E" stopOpacity="0" />
+                        <stop
+                          offset="0%"
+                          stopColor="#B7410E"
+                          stopOpacity="0.32"
+                        />
+                        <stop
+                          offset="100%"
+                          stopColor="#B7410E"
+                          stopOpacity="0"
+                        />
                       </linearGradient>
                     </defs>
 
@@ -3327,12 +3475,7 @@ function DashboardScreen() {
                 </div>
 
                 <div className="space-y-4 p-5">
-                  {[
-                    ['MCP servers', '12 / 12', 100],
-                    ['Agent connections', '24 / 25', 96],
-                    ['Policy engine', 'Healthy', 100],
-                    ['Audit pipeline', 'Healthy', 100],
-                  ].map(([label, value, percent]) => (
+                  {networkHealthRows.map(([label, value, percent]) => (
                     <div key={String(label)}>
                       <div className="flex items-center justify-between font-mono text-[8px] uppercase tracking-[0.12em]">
                         <span className="text-[#756B64]">{label}</span>
@@ -3408,11 +3551,11 @@ function DashboardScreen() {
                       </span>
                       <span
                         className={`font-mono text-[7px] uppercase tracking-[0.12em] ${
-                          execution.status === 'Succeeded'
-                            ? 'text-[#C96B42]'
-                            : execution.status === 'Approval'
-                              ? 'text-[#B9A88D]'
-                              : 'text-[#8C4B42]'
+                          execution.status === "Succeeded"
+                            ? "text-[#C96B42]"
+                            : execution.status === "Approval"
+                              ? "text-[#B9A88D]"
+                              : "text-[#8C4B42]"
                         }`}
                       >
                         {execution.status}
@@ -3433,7 +3576,7 @@ function DashboardScreen() {
         </div>
       </div>
     </motion.div>
-  )
+  );
 }
 
 function App() {

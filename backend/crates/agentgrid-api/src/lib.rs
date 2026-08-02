@@ -1,10 +1,18 @@
 //! HTTP routes and response models for the AgentGrid API.
 
 use agentgrid_core::ExecutionState;
-use agentgrid_db::Database;
+use agentgrid_db::{ControlPlaneRepository, Database};
 use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
 use serde::{Deserialize, Serialize};
 use tower_http::trace::TraceLayer;
+
+mod control_plane;
+mod error;
+
+pub use control_plane::{CreateMcpServerRequest, CreatePolicyRequest, CreateToolRequest};
+pub use error::ErrorResponse;
+
+use error::ApiError;
 
 /// Default development address used by the AgentGrid API.
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8080";
@@ -28,6 +36,13 @@ impl AppState {
     #[must_use]
     pub const fn without_database() -> Self {
         Self { database: None }
+    }
+
+    pub(crate) fn repository(&self) -> Result<ControlPlaneRepository, ApiError> {
+        self.database
+            .as_ref()
+            .map(Database::repository)
+            .ok_or_else(ApiError::database_unavailable)
     }
 }
 
@@ -55,6 +70,7 @@ pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/api/v1/status", get(api_status))
+        .merge(control_plane::router())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -108,7 +124,7 @@ async fn api_status(State(state): State<AppState>) -> Json<ApiStatusResponse> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ApiStatusResponse, AppState, HealthResponse, app};
+    use super::{ApiStatusResponse, AppState, ErrorResponse, HealthResponse, app};
     use axum::{
         body::Body,
         http::{Request, StatusCode},
@@ -154,6 +170,56 @@ mod tests {
         assert_eq!(payload.api_version, "v1");
         assert_eq!(payload.database, "not_configured");
         assert!(payload.accepting_requests);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn control_plane_route_requires_database() -> Result<(), Box<dyn std::error::Error>> {
+        let response = app(AppState::without_database())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/mcp-servers")
+                    .body(Body::empty())?,
+            )
+            .await?;
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let body = response.into_body().collect().await?.to_bytes();
+        let payload: ErrorResponse = serde_json::from_slice(&body)?;
+
+        assert_eq!(payload.code, "database_unavailable");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_policy_scope_returns_validation_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let response = app(AppState::without_database())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/policies")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{
+                            "name": "Invalid global policy",
+                            "scope_kind": "global",
+                            "server_id": 1,
+                            "effect": "allow"
+                        }"#,
+                    ))?,
+            )
+            .await?;
+
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let body = response.into_body().collect().await?.to_bytes();
+        let payload: ErrorResponse = serde_json::from_slice(&body)?;
+
+        assert_eq!(payload.code, "invalid_request");
 
         Ok(())
     }

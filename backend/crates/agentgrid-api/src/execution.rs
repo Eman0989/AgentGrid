@@ -3,6 +3,7 @@
 use agentgrid_db::{
     AuditEvent, ControlPlaneRepository, Execution, NewExecution, Policy, PolicyResolution,
 };
+use agentgrid_mcp::{ToolCallRequest, call_stdio_tool};
 use agentgrid_policy::{PolicyDecision, PolicyRule, PolicyScope, evaluate_policies};
 use axum::{
     Json, Router,
@@ -23,6 +24,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/v1/executions/{execution_id}/start",
             post(start_execution),
+        )
+        .route(
+            "/api/v1/executions/{execution_id}/dispatch",
+            post(dispatch_execution),
         )
         .route(
             "/api/v1/executions/{execution_id}/complete",
@@ -274,6 +279,94 @@ async fn start_execution(
         .ok_or_else(|| ApiError::conflict("Only a pending execution can be started"))?;
 
     Ok(Json(execution))
+}
+
+async fn dispatch_execution(
+    State(state): State<AppState>,
+    Path(execution_id): Path<i64>,
+) -> Result<Json<Execution>, ApiError> {
+    let repository = state.repository()?;
+
+    let execution = load_execution(&repository, execution_id).await?;
+
+    if execution.status != "pending" {
+        return Err(ApiError::conflict(
+            "Only a pending execution can be dispatched",
+        ));
+    }
+
+    let server = repository
+        .get_mcp_server(execution.server_id)
+        .await
+        .map_err(ApiError::database)?
+        .ok_or_else(|| ApiError::not_found("MCP server", execution.server_id))?;
+
+    if !server.enabled {
+        return Err(ApiError::conflict("The execution's MCP server is disabled"));
+    }
+
+    if server.transport.trim() != "stdio" {
+        return Err(ApiError::conflict(
+            "Only stdio MCP servers can currently be dispatched",
+        ));
+    }
+
+    let tools = repository
+        .list_tools_by_server(execution.server_id)
+        .await
+        .map_err(ApiError::database)?;
+
+    let tool = tools
+        .iter()
+        .find(|tool| tool.id == execution.tool_id)
+        .ok_or_else(|| ApiError::not_found("Tool", execution.tool_id))?;
+
+    if !tool.enabled {
+        return Err(ApiError::conflict("The execution's tool is disabled"));
+    }
+
+    let tool_call = ToolCallRequest::new(tool.name.clone(), &execution.input)
+        .map_err(|error| ApiError::invalid_request(error.to_string()))?;
+
+    repository
+        .start_execution(execution_id)
+        .await
+        .map_err(ApiError::database)?
+        .ok_or_else(|| ApiError::conflict("Only a pending execution can be dispatched"))?;
+
+    let result = call_stdio_tool(&server.configuration, &tool_call).await;
+
+    match result {
+        Ok(outcome) if outcome.is_error => {
+            let failed = repository
+                .fail_execution(execution_id, "MCP tool returned an error response")
+                .await
+                .map_err(ApiError::database)?
+                .ok_or_else(|| ApiError::conflict("The execution could not be marked as failed"))?;
+
+            Ok(Json(failed))
+        }
+        Ok(outcome) => {
+            let completed = repository
+                .complete_execution(execution_id, &outcome.output)
+                .await
+                .map_err(ApiError::database)?
+                .ok_or_else(|| ApiError::conflict("The execution could not be completed"))?;
+
+            Ok(Json(completed))
+        }
+        Err(error) => {
+            let error_message = format!("MCP dispatch failed: {error}");
+
+            let failed = repository
+                .fail_execution(execution_id, &error_message)
+                .await
+                .map_err(ApiError::database)?
+                .ok_or_else(|| ApiError::conflict("The execution could not be marked as failed"))?;
+
+            Ok(Json(failed))
+        }
+    }
 }
 
 async fn complete_execution(

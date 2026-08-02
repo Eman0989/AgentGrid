@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 agentgrid-core = { path = "../agentgrid-core" }
 agentgrid-db = { version = "0.1.0", path = "../agentgrid-db" }
+agentgrid-mcp = { version = "0.1.0", path = "../agentgrid-mcp" }
 agentgrid-policy = { version = "0.1.0", path = "../agentgrid-policy" }
 axum = "0.8.9"
 dotenvy = "0.15"

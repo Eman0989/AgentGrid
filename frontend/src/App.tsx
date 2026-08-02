@@ -3073,7 +3073,104 @@ function AgentGridLogo({ compact = false }: { compact?: boolean }) {
   )
 }
 
+type DashboardSection =
+  | "overview"
+  | "agents"
+  | "executions"
+  | "policies"
+  | "mcpServers"
+  | "auditLog"
+
+type DashboardSectionRow = {
+  id: string
+  title: string
+  detail: string
+  meta: string
+}
+
+const dashboardNavigationItems = [
+  {
+    id: "overview",
+    label: "Overview",
+    icon: LayoutDashboard,
+  },
+  {
+    id: "agents",
+    label: "Agents",
+    icon: Bot,
+  },
+  {
+    id: "executions",
+    label: "Executions",
+    icon: Workflow,
+  },
+  {
+    id: "policies",
+    label: "Policies",
+    icon: ShieldCheck,
+  },
+  {
+    id: "mcpServers",
+    label: "MCP servers",
+    icon: ServerCog,
+  },
+  {
+    id: "auditLog",
+    label: "Audit log",
+    icon: Database,
+  },
+] as const
+
+const dashboardSectionCopy: Record<
+  DashboardSection,
+  {
+    eyebrow: string
+    title: string
+    subtitle: string
+  }
+> = {
+  overview: {
+    eyebrow: "Control plane",
+    title: "Overview",
+    subtitle:
+      "Live infrastructure, policy, and execution health.",
+  },
+  agents: {
+    eyebrow: "Agent registry",
+    title: "Agents",
+    subtitle:
+      "Review autonomous clients connected to AgentGrid.",
+  },
+  executions: {
+    eyebrow: "Governed activity",
+    title: "Executions",
+    subtitle:
+      "Inspect recent tool requests and their outcomes.",
+  },
+  policies: {
+    eyebrow: "Decision layer",
+    title: "Policies",
+    subtitle:
+      "Review the rules governing tool execution.",
+  },
+  mcpServers: {
+    eyebrow: "Infrastructure",
+    title: "MCP servers",
+    subtitle:
+      "Inspect registered Model Context Protocol servers.",
+  },
+  auditLog: {
+    eyebrow: "Observability",
+    title: "Audit log",
+    subtitle:
+      "Review immutable control-plane activity.",
+  },
+}
+
 function DashboardScreen() {
+  const [activeSection, setActiveSection] =
+    useState<DashboardSection>("overview")
+
   const [dashboardSnapshot, setDashboardSnapshot] =
     useState<DashboardSnapshot | null>(null);
 
@@ -3256,7 +3353,7 @@ function DashboardScreen() {
     ? "Control plane unavailable"
     : dashboardSnapshot
       ? isOperational
-        ? "{systemStatusTitle}"
+        ? "Control plane healthy"
         : "Control plane degraded"
       : "Checking control plane";
 
@@ -3274,6 +3371,89 @@ function DashboardScreen() {
           minute: "2-digit",
         })}`
       : "Loading live data";
+
+  const activeSectionCopy =
+    dashboardSectionCopy[activeSection]
+
+  const sectionRows =
+    useMemo<DashboardSectionRow[]>(() => {
+      if (activeSection === "executions") {
+        const toolsById = new Map(
+          (dashboardSnapshot?.tools ?? []).map(
+            (tool) =>
+              [tool.id, tool.name] as const,
+          ),
+        )
+
+        return (
+          dashboardSnapshot?.executions.map(
+            (execution) => ({
+              id: String(execution.id),
+              title:
+                toolsById.get(
+                  execution.tool_id,
+                ) ??
+                `Tool #${execution.tool_id}`,
+              detail:
+                `${formatExecutionStatus(
+                  execution.status,
+                )} · ${execution.requested_by}`,
+              meta: formatExecutionTime(
+                execution.requested_at,
+              ),
+            }),
+          ) ?? []
+        )
+      }
+
+      if (activeSection === "policies") {
+        return (
+          dashboardSnapshot?.policies.map(
+            (policy) => ({
+              id: String(policy.id),
+              title: policy.name,
+              detail:
+                `${policy.scope_kind} scope · ${
+                  policy.enabled
+                    ? "Enabled"
+                    : "Disabled"
+                }`,
+              meta: policy.effect
+                .replace(/_/g, " ")
+                .toUpperCase(),
+            }),
+          ) ?? []
+        )
+      }
+
+      if (activeSection === "mcpServers") {
+        return (
+          dashboardSnapshot?.servers.map(
+            (server) => ({
+              id: String(server.id),
+              title: server.name,
+              detail:
+                `${server.transport} transport`,
+              meta: server.enabled
+                ? "ENABLED"
+                : "DISABLED",
+            }),
+          ) ?? []
+        )
+      }
+
+      return []
+    }, [activeSection, dashboardSnapshot])
+
+  const sectionEmptyMessage =
+    activeSection === "agents"
+      ? "The agent registry API has not been added yet."
+      : activeSection === "auditLog"
+        ? "The audit-log API has not been added yet."
+        : dashboardError
+          ? "Live data is currently unavailable."
+          : "No records are available for this section."
+
 
   return (
     <motion.div
@@ -3300,34 +3480,11 @@ function DashboardScreen() {
           <AgentGridLogo />
 
           <div className="mt-10 space-y-1">
-            {[
-              {
-                label: "Overview",
-                icon: LayoutDashboard,
-                active: true,
-              },
-              {
-                label: "Agents",
-                icon: Bot,
-              },
-              {
-                label: "Executions",
-                icon: Workflow,
-              },
-              {
-                label: "Policies",
-                icon: ShieldCheck,
-              },
-              {
-                label: "MCP servers",
-                icon: ServerCog,
-              },
-              {
-                label: "Audit log",
-                icon: Database,
-              },
-            ].map((item, index) => {
+            {dashboardNavigationItems.map((item, index) => {
               const Icon = item.icon;
+
+                const isActive =
+                  activeSection === item.id
 
               return (
                 <motion.button
@@ -3339,8 +3496,12 @@ function DashboardScreen() {
                     duration: 0.45,
                   }}
                   type="button"
+                    onClick={() =>
+                      setActiveSection(item.id)
+                    }
+                    aria-pressed={isActive}
                   className={`flex w-full items-center gap-3 px-3 py-2.5 text-left font-mono text-[9px] uppercase tracking-[0.14em] transition-colors ${
-                    item.active
+                    isActive
                       ? "border border-[#5F2A18] bg-[#27130B] text-[#F07635]"
                       : "border border-transparent text-[#786E67] hover:bg-[#110C09] hover:text-[#C5B9AF]"
                   }`}
@@ -3376,7 +3537,7 @@ function DashboardScreen() {
 
             <div className="hidden lg:block">
               <p className="font-mono text-[8px] uppercase tracking-[0.2em] text-[#746A63]">
-                Control plane / overview
+                Control plane / {activeSectionCopy.title}
               </p>
               <h1 className="mt-1 font-display text-lg font-medium tracking-[-0.035em] text-[#E8E2D5]">
                 Good evening, Eman
@@ -3411,6 +3572,38 @@ function DashboardScreen() {
           </header>
 
           <main className="min-h-0 flex-1 overflow-y-auto px-5 py-6 sm:px-7 lg:px-9 lg:py-8">
+            <div className="mb-4 flex gap-2 overflow-x-auto pb-1 lg:hidden">
+              {dashboardNavigationItems.map(
+                (item) => {
+                  const Icon = item.icon
+                  const isActive =
+                    activeSection === item.id
+
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() =>
+                        setActiveSection(item.id)
+                      }
+                      aria-pressed={isActive}
+                      className={`flex shrink-0 items-center gap-2 border px-3 py-2 font-mono text-[7px] uppercase tracking-[0.12em] ${
+                        isActive
+                          ? "border-[#65301D] bg-[#1A0F0A] text-[#E7D9CC]"
+                          : "border-[#2A1A14] bg-[#0D0907] text-[#716760]"
+                      }`}
+                    >
+                      <Icon size={12} />
+                      {item.label}
+                    </button>
+                  )
+                },
+              )}
+            </div>
+
+            {activeSection === "overview" ? (
+              <>
+
             <motion.section
               initial={{ opacity: 0, y: 14 }}
               animate={{ opacity: 1, y: 0 }}
@@ -3679,6 +3872,86 @@ function DashboardScreen() {
                 </div>
               </div>
             </motion.section>
+
+              </>
+            ) : (
+              <motion.section
+                key={activeSection}
+                initial={{
+                  opacity: 0,
+                  y: 8,
+                }}
+                animate={{
+                  opacity: 1,
+                  y: 0,
+                }}
+                transition={{
+                  duration: 0.28,
+                  ease: "easeOut",
+                }}
+                className="border border-[#2A1A14] bg-[#0D0907]/90"
+              >
+                <div className="border-b border-[#2A1A14] px-5 py-5 sm:px-6">
+                  <p className="font-mono text-[7px] uppercase tracking-[0.18em] text-[#8D5C43]">
+                    {activeSectionCopy.eyebrow}
+                  </p>
+
+                  <h2 className="mt-2 font-display text-xl font-semibold tracking-[-0.035em] text-[#E8E2D5]">
+                    {activeSectionCopy.title}
+                  </h2>
+
+                  <p className="mt-2 max-w-xl text-sm leading-6 text-[#756B64]">
+                    {activeSectionCopy.subtitle}
+                  </p>
+                </div>
+
+                <div>
+                  {sectionRows.length === 0 ? (
+                    <div className="px-5 py-14 text-center sm:px-6">
+                      <p className="font-mono text-[8px] uppercase tracking-[0.15em] text-[#6B6059]">
+                        {sectionEmptyMessage}
+                      </p>
+                    </div>
+                  ) : (
+                    sectionRows.map(
+                      (row, index) => (
+                        <motion.div
+                          key={row.id}
+                          initial={{
+                            opacity: 0,
+                            x: -8,
+                          }}
+                          animate={{
+                            opacity: 1,
+                            x: 0,
+                          }}
+                          transition={{
+                            delay:
+                              0.05 +
+                              index * 0.04,
+                          }}
+                          className="grid gap-2 border-b border-[#211610] px-5 py-4 last:border-b-0 sm:grid-cols-[1fr_auto] sm:items-center sm:px-6"
+                        >
+                          <div>
+                            <p className="font-mono text-[9px] text-[#CFC2B8]">
+                              {row.title}
+                            </p>
+
+                            <p className="mt-1 font-mono text-[7px] uppercase tracking-[0.12em] text-[#6F655E]">
+                              {row.detail}
+                            </p>
+                          </div>
+
+                          <span className="font-mono text-[7px] uppercase tracking-[0.13em] text-[#A85A35]">
+                            {row.meta}
+                          </span>
+                        </motion.div>
+                      ),
+                    )
+                  )}
+                </div>
+              </motion.section>
+            )}
           </main>
         </div>
       </div>

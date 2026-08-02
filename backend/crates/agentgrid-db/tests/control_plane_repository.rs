@@ -6,7 +6,7 @@ use std::{
 
 use agentgrid_db::{
     ApprovalDecision, Database, NewApproval, NewAuditEvent, NewExecution, NewMcpServer, NewPolicy,
-    NewTool,
+    NewTool, PolicyResolution,
 };
 use sqlx::PgPool;
 
@@ -201,6 +201,189 @@ async fn repository_round_trip() -> Result<(), Box<dyn Error>> {
             Some("simulated execution failure")
         );
         assert!(failed.completed_at.is_some());
+
+        Ok(())
+    }
+    .await;
+
+    let cleanup_result = cleanup_test_server(database.pool(), server.id).await;
+
+    match (workflow_result, cleanup_result) {
+        (Err(workflow_error), _) => Err(workflow_error),
+        (Ok(()), Err(cleanup_error)) => Err(Box::new(cleanup_error) as Box<dyn Error>),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the local AgentGrid PostgreSQL database"]
+async fn policy_resolved_execution_round_trip() -> Result<(), Box<dyn Error>> {
+    let database_url = env::var("DATABASE_URL")?;
+
+    let database = Database::connect(&database_url).await?;
+    database.run_migrations().await?;
+
+    let repository = database.repository();
+
+    let unique_suffix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+
+    let server_name = format!("policy-resolution-server-{unique_suffix}");
+
+    let server = repository
+        .create_mcp_server(&NewMcpServer::new(&server_name, "stdio"))
+        .await?;
+
+    let workflow_result: Result<(), Box<dyn Error>> = async {
+        let tool = repository
+            .create_tool(&NewTool::new(server.id, "policy_resolution_tool"))
+            .await?;
+
+        let allow_policy_request = NewPolicy {
+            name: format!("policy-resolution-allow-{unique_suffix}"),
+            scope_kind: "tool".to_owned(),
+            server_id: Some(server.id),
+            tool_id: Some(tool.id),
+            effect: "allow".to_owned(),
+            priority: 10,
+            conditions: serde_json::json!({}),
+            enabled: true,
+        };
+
+        let deny_policy_request = NewPolicy {
+            name: format!("policy-resolution-deny-{unique_suffix}"),
+            scope_kind: "tool".to_owned(),
+            server_id: Some(server.id),
+            tool_id: Some(tool.id),
+            effect: "deny".to_owned(),
+            priority: 20,
+            conditions: serde_json::json!({}),
+            enabled: true,
+        };
+
+        let approval_policy_request = NewPolicy {
+            name: format!("policy-resolution-approval-{unique_suffix}"),
+            scope_kind: "tool".to_owned(),
+            server_id: Some(server.id),
+            tool_id: Some(tool.id),
+            effect: "require_approval".to_owned(),
+            priority: 30,
+            conditions: serde_json::json!({}),
+            enabled: true,
+        };
+
+        let allow_policy = repository.create_policy(&allow_policy_request).await?;
+
+        let deny_policy = repository.create_policy(&deny_policy_request).await?;
+
+        let approval_policy = repository.create_policy(&approval_policy_request).await?;
+
+        let mut allow_request = NewExecution::pending(server.id, tool.id, "policy-test-user");
+
+        allow_request.policy_id = Some(allow_policy.id);
+        allow_request.status = "denied".to_owned();
+        allow_request.input = serde_json::json!({
+            "operation": "allow"
+        });
+
+        let allowed = repository
+            .create_policy_resolved_execution(&allow_request, &PolicyResolution::Allow)
+            .await?;
+
+        assert_eq!(allowed.execution.status, "pending");
+        assert_eq!(allowed.execution.policy_id, Some(allow_policy.id));
+        assert!(allowed.execution.completed_at.is_none());
+        assert!(allowed.execution.error_message.is_none());
+        assert!(allowed.approval.is_none());
+
+        let allowed_events = repository
+            .list_audit_events_for_execution(allowed.execution.id)
+            .await?;
+
+        assert!(
+            allowed_events
+                .iter()
+                .any(|event| { event.event_type == "policy.allowed" })
+        );
+
+        let denial_reason = "Denied by the policy integration test";
+
+        let mut deny_request = NewExecution::pending(server.id, tool.id, "policy-test-user");
+
+        deny_request.policy_id = Some(deny_policy.id);
+        deny_request.input = serde_json::json!({
+            "operation": "deny"
+        });
+
+        let denied = repository
+            .create_policy_resolved_execution(
+                &deny_request,
+                &PolicyResolution::Deny {
+                    reason: denial_reason.to_owned(),
+                },
+            )
+            .await?;
+
+        assert_eq!(denied.execution.status, "denied");
+        assert_eq!(denied.execution.policy_id, Some(deny_policy.id));
+        assert_eq!(
+            denied.execution.error_message.as_deref(),
+            Some(denial_reason)
+        );
+        assert!(denied.execution.completed_at.is_some());
+        assert!(denied.approval.is_none());
+
+        let denied_events = repository
+            .list_audit_events_for_execution(denied.execution.id)
+            .await?;
+
+        assert!(
+            denied_events
+                .iter()
+                .any(|event| { event.event_type == "policy.denied" })
+        );
+
+        let mut approval_request = NewExecution::pending(server.id, tool.id, "policy-test-user");
+
+        approval_request.policy_id = Some(approval_policy.id);
+
+        approval_request.input = serde_json::json!({
+            "operation": "require-approval"
+        });
+
+        let awaiting = repository
+            .create_policy_resolved_execution(&approval_request, &PolicyResolution::RequireApproval)
+            .await?;
+
+        assert_eq!(awaiting.execution.status, "awaiting_approval");
+        assert_eq!(awaiting.execution.policy_id, Some(approval_policy.id));
+        assert!(awaiting.execution.completed_at.is_none());
+        assert!(awaiting.execution.error_message.is_none());
+
+        let approval = awaiting
+            .approval
+            .as_ref()
+            .ok_or("pending approval was not returned")?;
+
+        assert_eq!(approval.status, "pending");
+        assert_eq!(approval.execution_id, awaiting.execution.id);
+
+        let stored_approval = repository
+            .get_approval_for_execution(awaiting.execution.id)
+            .await?
+            .ok_or("stored approval was not found")?;
+
+        assert_eq!(stored_approval.id, approval.id);
+        assert_eq!(stored_approval.status, "pending");
+
+        let approval_events = repository
+            .list_audit_events_for_execution(awaiting.execution.id)
+            .await?;
+
+        assert!(
+            approval_events
+                .iter()
+                .any(|event| { event.event_type == "approval.requested" })
+        );
 
         Ok(())
     }

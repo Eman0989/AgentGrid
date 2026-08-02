@@ -17,6 +17,16 @@ export type McpServer = {
   updated_at: string;
 };
 
+export type CreateMcpServerInput = {
+  name: string;
+  transport: string;
+  configuration: Record<string, unknown>;
+  secret_refs: string[];
+  enabled: boolean;
+};
+
+export type UpdateMcpServerInput = Partial<CreateMcpServerInput>;
+
 export type Tool = {
   id: number;
   server_id: number;
@@ -76,22 +86,41 @@ const API_BASE_URL = (
   import.meta.env.VITE_AGENTGRID_API_BASE_URL ?? ""
 ).replace(/\/$/, "");
 
-async function requestJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+type RequestOptions = {
+  signal?: AbortSignal;
+  method?: "GET" | "POST" | "PATCH" | "DELETE";
+  body?: unknown;
+};
+
+async function requestJson<T>(
+  path: string,
+  options: RequestOptions = {},
+): Promise<T> {
+  const { signal, method = "GET", body } = options;
+
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+  };
+
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+
   const response = await fetch(`${API_BASE_URL}${path}`, {
+    method,
     signal,
-    headers: {
-      Accept: "application/json",
-    },
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
   });
 
   if (!response.ok) {
     let message = `AgentGrid API request failed (${response.status})`;
 
     try {
-      const body = (await response.json()) as ApiErrorBody;
+      const errorBody = (await response.json()) as ApiErrorBody;
 
-      if (body.message) {
-        message = body.message;
+      if (errorBody.message) {
+        message = errorBody.message;
       }
     } catch {
       // Keep the status-based fallback message.
@@ -100,22 +129,51 @@ async function requestJson<T>(path: string, signal?: AbortSignal): Promise<T> {
     throw new Error(message);
   }
 
+  if (response.status === 204) {
+    return undefined as T;
+  }
+
   return (await response.json()) as T;
+}
+
+export async function createMcpServer(
+  input: CreateMcpServerInput,
+): Promise<McpServer> {
+  return requestJson<McpServer>("/api/v1/mcp-servers", {
+    method: "POST",
+    body: input,
+  });
+}
+
+export async function updateMcpServer(
+  serverId: number,
+  input: UpdateMcpServerInput,
+): Promise<McpServer> {
+  return requestJson<McpServer>(`/api/v1/mcp-servers/${serverId}`, {
+    method: "PATCH",
+    body: input,
+  });
+}
+
+export async function deleteMcpServer(serverId: number): Promise<void> {
+  await requestJson<void>(`/api/v1/mcp-servers/${serverId}`, {
+    method: "DELETE",
+  });
 }
 
 export async function loadDashboardSnapshot(
   signal?: AbortSignal,
 ): Promise<DashboardSnapshot> {
   const [status, servers, policies, executions] = await Promise.all([
-    requestJson<ApiStatus>("/api/v1/status", signal),
-    requestJson<McpServer[]>("/api/v1/mcp-servers", signal),
-    requestJson<Policy[]>("/api/v1/policies", signal),
-    requestJson<Execution[]>("/api/v1/executions?limit=20", signal),
+    requestJson<ApiStatus>("/api/v1/status", { signal }),
+    requestJson<McpServer[]>("/api/v1/mcp-servers", { signal }),
+    requestJson<Policy[]>("/api/v1/policies", { signal }),
+    requestJson<Execution[]>("/api/v1/executions?limit=20", { signal }),
   ]);
 
   const toolGroups = await Promise.all(
     servers.map((server) =>
-      requestJson<Tool[]>(`/api/v1/mcp-servers/${server.id}/tools`, signal),
+      requestJson<Tool[]>(`/api/v1/mcp-servers/${server.id}/tools`, { signal }),
     ),
   );
 

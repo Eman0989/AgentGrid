@@ -44,6 +44,7 @@ import {
 } from 'lucide-react'
 import * as THREE from 'three'
 
+import McpServerManagement from './components/McpServerManagement'
 import SplashOverlay from './components/SplashOverlay'
 import {
   loadDashboardSnapshot,
@@ -3180,34 +3181,43 @@ function DashboardScreen() {
     null,
   );
 
-  useEffect(() => {
-    const controller = new AbortController();
+  const refreshDashboard = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        const snapshot =
+          await loadDashboardSnapshot(signal)
 
-    void loadDashboardSnapshot(controller.signal)
-      .then((snapshot) => {
-        if (controller.signal.aborted) {
-          return;
+        if (signal?.aborted) {
+          return
         }
 
-        setDashboardSnapshot(snapshot);
-        setDashboardUpdatedAt(new Date());
-      })
-      .catch((error: unknown) => {
-        if (controller.signal.aborted) {
-          return;
+        setDashboardSnapshot(snapshot)
+        setDashboardError(null)
+        setDashboardUpdatedAt(new Date())
+      } catch (error: unknown) {
+        if (signal?.aborted) {
+          return
         }
 
         setDashboardError(
           error instanceof Error
             ? error.message
             : "Unable to load AgentGrid dashboard data",
-        );
-      });
+        )
+      }
+    },
+    [],
+  )
+
+  useEffect(() => {
+    const controller = new AbortController()
+
+    void refreshDashboard(controller.signal)
 
     return () => {
-      controller.abort();
-    };
-  }, []);
+      controller.abort()
+    }
+  }, [refreshDashboard])
 
   const enabledServers =
     dashboardSnapshot?.servers.filter((server) => server.enabled).length ?? 0;
@@ -3874,6 +3884,15 @@ function DashboardScreen() {
             </motion.section>
 
               </>
+            ) : activeSection === "mcpServers" ? (
+              <McpServerManagement
+                servers={
+                  dashboardSnapshot?.servers ?? []
+                }
+                onChanged={() =>
+                  refreshDashboard()
+                }
+              />
             ) : (
               <motion.section
                 key={activeSection}

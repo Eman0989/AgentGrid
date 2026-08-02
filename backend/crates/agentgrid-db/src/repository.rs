@@ -74,6 +74,43 @@ impl ControlPlaneRepository {
         .await
     }
 
+    /// Updates an existing MCP server registration.
+    pub async fn update_mcp_server(
+        &self,
+        server_id: i64,
+        server: &NewMcpServer,
+    ) -> Result<Option<McpServer>, sqlx::Error> {
+        sqlx::query_as::<_, McpServer>(
+            r#"
+            UPDATE agentgrid.mcp_servers
+            SET
+                name = $2,
+                transport = $3,
+                configuration = $4,
+                secret_refs = $5,
+                enabled = $6
+            WHERE id = $1
+            RETURNING
+                id,
+                name,
+                transport,
+                configuration,
+                secret_refs,
+                enabled,
+                created_at,
+                updated_at
+            "#,
+        )
+        .bind(server_id)
+        .bind(server.name.trim())
+        .bind(server.transport.trim())
+        .bind(&server.configuration)
+        .bind(&server.secret_refs)
+        .bind(server.enabled)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
     /// Lists registered MCP servers in creation order.
     pub async fn list_mcp_servers(&self) -> Result<Vec<McpServer>, sqlx::Error> {
         sqlx::query_as::<_, McpServer>(

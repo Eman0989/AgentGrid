@@ -2,6 +2,15 @@
 
 use std::time::Duration;
 
+mod models;
+mod repository;
+
+pub use models::{
+    Approval, ApprovalDecision, AuditEvent, Execution, McpServer, NewApproval, NewAuditEvent,
+    NewExecution, NewMcpServer, NewPolicy, NewTool, Policy, Tool,
+};
+pub use repository::ControlPlaneRepository;
+
 use sqlx::{
     PgPool,
     migrate::{MigrateError, Migrator},
@@ -61,6 +70,12 @@ impl Database {
     /// Returns the underlying PostgreSQL pool.
     pub const fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// Creates a typed repository for control-plane records.
+    #[must_use]
+    pub fn repository(&self) -> ControlPlaneRepository {
+        ControlPlaneRepository::new(self.pool.clone())
     }
 }
 

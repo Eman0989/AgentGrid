@@ -1056,6 +1056,385 @@ async fn malformed_mcp_protocol_response_marks_execution_as_failed() -> Result<(
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database and the built AgentGrid demo MCP server"]
+async fn repeated_dispatch_preserves_terminal_state_and_audit_integrity()
+-> Result<(), Box<dyn Error>> {
+    let demo_path = required_env("AGENTGRID_DEMO_MCP_PATH")?;
+    let router = test_router().await?;
+
+    let (server_id, tools) =
+        register_demo_server(&router, &demo_path, "AgentGrid Repeated Dispatch E2E").await?;
+
+    let tool_id = tool_id_by_name(&tools, "echo")?;
+
+    create_tool_policy(
+        &router,
+        server_id,
+        tool_id,
+        "Allow repeated-dispatch lifecycle E2E",
+        "allow",
+    )
+    .await?;
+
+    let execution = create_execution(
+        &router,
+        server_id,
+        tool_id,
+        "agentgrid-repeated-dispatch-e2e",
+        json!({
+            "message": "This execution must succeed exactly once"
+        }),
+    )
+    .await?;
+
+    let execution_id = id(&execution)?;
+
+    let succeeded = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        succeeded.get("status").and_then(Value::as_str),
+        Some("succeeded")
+    );
+
+    let repeated_dispatch = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{execution_id}/dispatch"),
+        None,
+        StatusCode::CONFLICT,
+    )
+    .await?;
+
+    assert_eq!(
+        repeated_dispatch.get("code").and_then(Value::as_str),
+        Some("conflict")
+    );
+
+    let repeated_start = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{execution_id}/start"),
+        None,
+        StatusCode::CONFLICT,
+    )
+    .await?;
+
+    assert_eq!(
+        repeated_start.get("code").and_then(Value::as_str),
+        Some("conflict")
+    );
+
+    let final_execution = expect_json(
+        &router,
+        Method::GET,
+        &format!("/api/v1/executions/{execution_id}"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        final_execution.get("status").and_then(Value::as_str),
+        Some("succeeded"),
+        "repeated transitions changed the terminal state: {final_execution}"
+    );
+
+    assert!(
+        final_execution
+            .get("completed_at")
+            .is_some_and(|value| !value.is_null())
+    );
+
+    let events = load_audit_events(&router, execution_id).await?;
+
+    assert_eq!(event_type_count(&events, "policy.allowed"), 1);
+    assert_eq!(event_type_count(&events, "execution.started"), 1);
+    assert_eq!(event_type_count(&events, "execution.succeeded"), 1);
+    assert_eq!(event_type_count(&events, "execution.failed"), 0);
+
+    let event_types: Vec<&str> = events
+        .iter()
+        .filter_map(|event| event.get("event_type").and_then(Value::as_str))
+        .collect();
+
+    let allowed_position = event_types
+        .iter()
+        .position(|event_type| *event_type == "policy.allowed")
+        .ok_or_else(|| invalid_data(format!("missing policy.allowed: {events:?}")))?;
+
+    let started_position = event_types
+        .iter()
+        .position(|event_type| *event_type == "execution.started")
+        .ok_or_else(|| invalid_data(format!("missing execution.started: {events:?}")))?;
+
+    let succeeded_position = event_types
+        .iter()
+        .position(|event_type| *event_type == "execution.succeeded")
+        .ok_or_else(|| invalid_data(format!("missing execution.succeeded: {events:?}")))?;
+
+    assert!(
+        allowed_position < started_position && started_position < succeeded_position,
+        "execution audit events were not chronologically ordered: {event_types:?}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database and the built AgentGrid demo MCP server"]
+async fn concurrent_dispatch_allows_exactly_one_execution() -> Result<(), Box<dyn Error>> {
+    let demo_path = required_env("AGENTGRID_DEMO_MCP_PATH")?;
+    let router = test_router().await?;
+
+    let (server_id, tools) =
+        register_demo_server(&router, &demo_path, "AgentGrid Concurrent Dispatch E2E").await?;
+
+    let tool_id = tool_id_by_name(&tools, "echo")?;
+
+    create_tool_policy(
+        &router,
+        server_id,
+        tool_id,
+        "Allow concurrent-dispatch lifecycle E2E",
+        "allow",
+    )
+    .await?;
+
+    let execution = create_execution(
+        &router,
+        server_id,
+        tool_id,
+        "agentgrid-concurrent-dispatch-e2e",
+        json!({
+            "message": "Only one concurrent dispatch may run"
+        }),
+    )
+    .await?;
+
+    let execution_id = id(&execution)?;
+    let uri = format!("/api/v1/executions/{execution_id}/dispatch");
+
+    let first_request = request_json(&router, Method::POST, &uri, None);
+
+    let second_request = request_json(&router, Method::POST, &uri, None);
+
+    let (first_result, second_result) = tokio::join!(first_request, second_request);
+
+    let (first_status, first_payload) = first_result?;
+    let (second_status, second_payload) = second_result?;
+
+    let responses = [
+        (first_status, first_payload),
+        (second_status, second_payload),
+    ];
+
+    let successful_responses = responses
+        .iter()
+        .filter(|(status, _)| *status == StatusCode::OK)
+        .count();
+
+    let conflicting_responses = responses
+        .iter()
+        .filter(|(status, _)| *status == StatusCode::CONFLICT)
+        .count();
+
+    assert_eq!(
+        successful_responses, 1,
+        "concurrent dispatch did not produce exactly one success: {responses:?}"
+    );
+
+    assert_eq!(
+        conflicting_responses, 1,
+        "concurrent dispatch did not produce exactly one conflict: {responses:?}"
+    );
+
+    let successful_payload = responses
+        .iter()
+        .find(|(status, _)| *status == StatusCode::OK)
+        .map(|(_, payload)| payload)
+        .ok_or_else(|| invalid_data(format!("missing successful response: {responses:?}")))?;
+
+    assert_eq!(
+        successful_payload.get("status").and_then(Value::as_str),
+        Some("succeeded")
+    );
+
+    let conflict_payload = responses
+        .iter()
+        .find(|(status, _)| *status == StatusCode::CONFLICT)
+        .map(|(_, payload)| payload)
+        .ok_or_else(|| invalid_data(format!("missing conflict response: {responses:?}")))?;
+
+    assert_eq!(
+        conflict_payload.get("code").and_then(Value::as_str),
+        Some("conflict")
+    );
+
+    let final_execution = expect_json(
+        &router,
+        Method::GET,
+        &format!("/api/v1/executions/{execution_id}"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        final_execution.get("status").and_then(Value::as_str),
+        Some("succeeded")
+    );
+
+    let events = load_audit_events(&router, execution_id).await?;
+
+    assert_eq!(event_type_count(&events, "policy.allowed"), 1);
+    assert_eq!(event_type_count(&events, "execution.started"), 1);
+    assert_eq!(event_type_count(&events, "execution.succeeded"), 1);
+    assert_eq!(event_type_count(&events, "execution.failed"), 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database and the built AgentGrid demo MCP server"]
+async fn approval_decision_can_only_be_applied_once() -> Result<(), Box<dyn Error>> {
+    let demo_path = required_env("AGENTGRID_DEMO_MCP_PATH")?;
+    let router = test_router().await?;
+
+    let (server_id, tools) =
+        register_demo_server(&router, &demo_path, "AgentGrid Single Approval E2E").await?;
+
+    let tool_id = tool_id_by_name(&tools, "echo")?;
+
+    create_tool_policy(
+        &router,
+        server_id,
+        tool_id,
+        "Require one lifecycle approval",
+        "require_approval",
+    )
+    .await?;
+
+    let execution = create_execution(
+        &router,
+        server_id,
+        tool_id,
+        "agentgrid-single-approval-e2e",
+        json!({
+            "message": "This approval may only be decided once"
+        }),
+    )
+    .await?;
+
+    assert_eq!(
+        execution.get("status").and_then(Value::as_str),
+        Some("awaiting_approval")
+    );
+
+    let execution_id = id(&execution)?;
+    let decision_uri = format!("/api/v1/executions/{execution_id}/approval/decision");
+
+    let approved = expect_json(
+        &router,
+        Method::POST,
+        &decision_uri,
+        Some(json!({
+            "decision": "approved",
+            "decided_by": "first-reviewer",
+            "decision_reason": "The first and only valid decision"
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        approved.get("status").and_then(Value::as_str),
+        Some("approved")
+    );
+
+    let repeated_decision = expect_json(
+        &router,
+        Method::POST,
+        &decision_uri,
+        Some(json!({
+            "decision": "rejected",
+            "decided_by": "second-reviewer",
+            "decision_reason": "This later decision must not replace approval"
+        })),
+        StatusCode::CONFLICT,
+    )
+    .await?;
+
+    assert_eq!(
+        repeated_decision.get("code").and_then(Value::as_str),
+        Some("conflict")
+    );
+
+    let stored_approval = expect_json(
+        &router,
+        Method::GET,
+        &format!("/api/v1/executions/{execution_id}/approval"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        stored_approval.get("status").and_then(Value::as_str),
+        Some("approved")
+    );
+
+    assert_eq!(
+        stored_approval.get("decided_by").and_then(Value::as_str),
+        Some("first-reviewer")
+    );
+
+    let pending_execution = expect_json(
+        &router,
+        Method::GET,
+        &format!("/api/v1/executions/{execution_id}"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        pending_execution.get("status").and_then(Value::as_str),
+        Some("pending")
+    );
+
+    let succeeded = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        succeeded.get("status").and_then(Value::as_str),
+        Some("succeeded")
+    );
+
+    let events = load_audit_events(&router, execution_id).await?;
+
+    assert_eq!(event_type_count(&events, "approval.requested"), 1);
+    assert_eq!(event_type_count(&events, "approval.approved"), 1);
+    assert_eq!(event_type_count(&events, "approval.rejected"), 0);
+    assert_eq!(event_type_count(&events, "execution.started"), 1);
+    assert_eq!(event_type_count(&events, "execution.succeeded"), 1);
+
+    Ok(())
+}
+
 async fn test_router() -> Result<Router, Box<dyn Error>> {
     let database_url = required_env("DATABASE_URL")?;
     let database = Database::connect(&database_url).await?;
@@ -1191,6 +1570,42 @@ async fn load_audit_events(
         .as_array()
         .cloned()
         .ok_or_else(|| invalid_data(format!("audit-event response was not an array: {payload}")))
+}
+
+fn event_type_count(events: &[Value], expected: &str) -> usize {
+    events
+        .iter()
+        .filter(|event| event.get("event_type").and_then(Value::as_str) == Some(expected))
+        .count()
+}
+
+async fn request_json(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> Result<(StatusCode, Value), Box<dyn Error>> {
+    let mut builder = Request::builder().method(method).uri(uri);
+
+    let body = match body {
+        Some(payload) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(serde_json::to_vec(&payload)?)
+        }
+        None => Body::empty(),
+    };
+
+    let response = router.clone().oneshot(builder.body(body)?).await?;
+    let status = response.status();
+    let bytes = response.into_body().collect().await?.to_bytes();
+
+    let payload = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)?
+    };
+
+    Ok((status, payload))
 }
 
 fn assert_event_type(events: &[Value], expected: &str) {

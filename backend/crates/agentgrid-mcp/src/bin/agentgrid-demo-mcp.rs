@@ -29,6 +29,11 @@ struct ErrorInput {
     message: String,
 }
 
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct EnvironmentVariableInput {
+    name: String,
+}
+
 #[tool_router(server_handler)]
 impl AgentGridDemoServer {
     #[tool(description = "Return the supplied message unchanged")]
@@ -47,6 +52,18 @@ impl AgentGridDemoServer {
             "left": left,
             "right": right,
             "sum": left + right,
+        }))
+    }
+
+    #[tool(
+        description = "Report whether an environment variable is present without returning its value"
+    )]
+    fn environment_variable_present(
+        &self,
+        Parameters(EnvironmentVariableInput { name }): Parameters<EnvironmentVariableInput>,
+    ) -> CallToolResult {
+        CallToolResult::structured(json!({
+            "present": std::env::var_os(name).is_some(),
         }))
     }
 

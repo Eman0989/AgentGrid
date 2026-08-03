@@ -1,7 +1,7 @@
 //! Versioned HTTP routes for AgentGrid control-plane resources.
 
 use agentgrid_db::{McpServer, NewMcpServer, NewPolicy, NewTool, Policy, Tool};
-use agentgrid_mcp::discover_stdio_tools;
+use agentgrid_mcp::{discover_stdio_tools, validate_secret_refs};
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -76,12 +76,9 @@ impl CreateMcpServerRequest {
             ));
         }
 
-        if let Some(secret_refs) = &self.secret_refs
-            && !secret_refs.is_array()
-        {
-            return Err(ApiError::invalid_request(
-                "secret_refs must be a JSON array",
-            ));
+        if let Some(secret_refs) = &self.secret_refs {
+            validate_secret_refs(secret_refs)
+                .map_err(|error| ApiError::invalid_request(error.to_string()))?;
         }
 
         Ok(())
@@ -151,12 +148,9 @@ impl UpdateMcpServerRequest {
             ));
         }
 
-        if let Some(secret_refs) = &self.secret_refs
-            && !secret_refs.is_array()
-        {
-            return Err(ApiError::invalid_request(
-                "secret_refs must be a JSON array",
-            ));
+        if let Some(secret_refs) = &self.secret_refs {
+            validate_secret_refs(secret_refs)
+                .map_err(|error| ApiError::invalid_request(error.to_string()))?;
         }
 
         Ok(())
@@ -559,7 +553,7 @@ async fn discover_tools(
         ));
     }
 
-    let discovered_tools = discover_stdio_tools(&server.configuration)
+    let discovered_tools = discover_stdio_tools(&server.configuration, &server.secret_refs)
         .await
         .map_err(ApiError::mcp_gateway)?;
 

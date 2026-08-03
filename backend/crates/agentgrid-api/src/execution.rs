@@ -411,7 +411,7 @@ async fn dispatch_execution(
         .map_err(ApiError::database)?
         .ok_or_else(|| ApiError::conflict("Only a pending execution can be dispatched"))?;
 
-    let result = call_stdio_tool(&server.configuration, &tool_call).await;
+    let result = call_stdio_tool(&server.configuration, &server.secret_refs, &tool_call).await;
 
     match result {
         Ok(outcome) if outcome.is_error => {

@@ -598,6 +598,464 @@ async fn invalid_tool_input_is_rejected_before_execution_creation() -> Result<()
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database and the built AgentGrid demo MCP server"]
+async fn missing_mcp_executable_marks_execution_as_failed() -> Result<(), Box<dyn Error>> {
+    let demo_path = required_env("AGENTGRID_DEMO_MCP_PATH")?;
+    let router = test_router().await?;
+
+    let (server_id, tools) =
+        register_demo_server(&router, &demo_path, "AgentGrid Missing Executable E2E").await?;
+
+    let tool_id = tool_id_by_name(&tools, "echo")?;
+
+    create_tool_policy(
+        &router,
+        server_id,
+        tool_id,
+        "Allow missing-executable MCP E2E",
+        "allow",
+    )
+    .await?;
+
+    let missing_command = "/agentgrid/nonexistent/agentgrid-mcp-server";
+
+    let updated_server = expect_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v1/mcp-servers/{server_id}"),
+        Some(json!({
+            "configuration": {
+                "command": missing_command,
+                "args": [],
+                "env": {},
+                "timeout_ms": 1000
+            }
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        updated_server
+            .pointer("/configuration/command")
+            .and_then(Value::as_str),
+        Some(missing_command),
+        "the failing MCP configuration was not persisted: {updated_server}"
+    );
+
+    let execution = create_execution(
+        &router,
+        server_id,
+        tool_id,
+        "agentgrid-missing-executable-e2e",
+        json!({
+            "message": "This tool call must fail during process spawn"
+        }),
+    )
+    .await?;
+
+    assert_eq!(
+        execution.get("status").and_then(Value::as_str),
+        Some("pending")
+    );
+
+    let execution_id = id(&execution)?;
+
+    let failed = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        failed.get("status").and_then(Value::as_str),
+        Some("failed"),
+        "spawn failure did not fail the execution: {failed}"
+    );
+
+    assert!(
+        failed.get("output").is_some_and(Value::is_null),
+        "spawn failure unexpectedly persisted output: {failed}"
+    );
+
+    assert!(
+        failed
+            .get("completed_at")
+            .is_some_and(|value| !value.is_null()),
+        "spawn failure did not complete the execution: {failed}"
+    );
+
+    let error_message = failed
+        .get("error_message")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            invalid_data(format!(
+                "spawn failure did not persist an error message: {failed}"
+            ))
+        })?;
+
+    assert!(
+        error_message.starts_with("MCP dispatch failed: could not start MCP server:"),
+        "unexpected spawn-failure message: {error_message}"
+    );
+
+    let events = load_audit_events(&router, execution_id).await?;
+
+    assert_event_type(&events, "policy.allowed");
+    assert_event_type(&events, "execution.started");
+    assert_event_type(&events, "execution.failed");
+
+    assert!(
+        !events.iter().any(|event| {
+            event.get("event_type").and_then(Value::as_str) == Some("execution.succeeded")
+        }),
+        "failed transport unexpectedly recorded success: {events:?}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database and the built AgentGrid demo MCP server"]
+async fn mcp_initialization_timeout_marks_execution_as_failed() -> Result<(), Box<dyn Error>> {
+    let demo_path = required_env("AGENTGRID_DEMO_MCP_PATH")?;
+    let router = test_router().await?;
+
+    let (server_id, tools) =
+        register_demo_server(&router, &demo_path, "AgentGrid MCP Timeout E2E").await?;
+
+    let tool_id = tool_id_by_name(&tools, "echo")?;
+
+    create_tool_policy(
+        &router,
+        server_id,
+        tool_id,
+        "Allow MCP initialization-timeout E2E",
+        "allow",
+    )
+    .await?;
+
+    let updated_server = expect_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v1/mcp-servers/{server_id}"),
+        Some(json!({
+            "configuration": {
+                "command": "/bin/sh",
+                "args": ["-c", "sleep 5"],
+                "env": {},
+                "timeout_ms": 100
+            }
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        updated_server
+            .pointer("/configuration/timeout_ms")
+            .and_then(Value::as_u64),
+        Some(100),
+        "timeout configuration was not persisted: {updated_server}"
+    );
+
+    let execution = create_execution(
+        &router,
+        server_id,
+        tool_id,
+        "agentgrid-timeout-e2e",
+        json!({
+            "message": "This MCP process must time out during initialization"
+        }),
+    )
+    .await?;
+
+    let execution_id = id(&execution)?;
+
+    let failed = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        failed.get("status").and_then(Value::as_str),
+        Some("failed"),
+        "initialization timeout did not fail the execution: {failed}"
+    );
+
+    assert!(
+        failed.get("output").is_some_and(Value::is_null),
+        "timed-out execution unexpectedly retained output: {failed}"
+    );
+
+    let error_message = failed
+        .get("error_message")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            invalid_data(format!(
+                "initialization timeout did not persist an error: {failed}"
+            ))
+        })?;
+
+    assert_eq!(
+        error_message,
+        "MCP dispatch failed: MCP initialization timed out after 100 milliseconds"
+    );
+
+    let events = load_audit_events(&router, execution_id).await?;
+
+    assert_event_type(&events, "policy.allowed");
+    assert_event_type(&events, "execution.started");
+    assert_event_type(&events, "execution.failed");
+
+    assert!(
+        !events.iter().any(|event| {
+            event.get("event_type").and_then(Value::as_str) == Some("execution.succeeded")
+        }),
+        "timed-out transport unexpectedly recorded success: {events:?}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database and the built AgentGrid demo MCP server"]
+async fn mcp_process_exit_during_initialization_marks_execution_as_failed()
+-> Result<(), Box<dyn Error>> {
+    let demo_path = required_env("AGENTGRID_DEMO_MCP_PATH")?;
+    let router = test_router().await?;
+
+    let (server_id, tools) =
+        register_demo_server(&router, &demo_path, "AgentGrid MCP Process Exit E2E").await?;
+
+    let tool_id = tool_id_by_name(&tools, "echo")?;
+
+    create_tool_policy(
+        &router,
+        server_id,
+        tool_id,
+        "Allow MCP process-exit E2E",
+        "allow",
+    )
+    .await?;
+
+    let updated_server = expect_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v1/mcp-servers/{server_id}"),
+        Some(json!({
+            "configuration": {
+                "command": "/bin/sh",
+                "args": ["-c", "exit 7"],
+                "env": {},
+                "timeout_ms": 1000
+            }
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        updated_server
+            .pointer("/configuration/command")
+            .and_then(Value::as_str),
+        Some("/bin/sh"),
+        "process-exit configuration was not persisted: {updated_server}"
+    );
+
+    let execution = create_execution(
+        &router,
+        server_id,
+        tool_id,
+        "agentgrid-process-exit-e2e",
+        json!({
+            "message": "This MCP process exits before initialization"
+        }),
+    )
+    .await?;
+
+    let execution_id = id(&execution)?;
+
+    let failed = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        failed.get("status").and_then(Value::as_str),
+        Some("failed"),
+        "unexpected process exit did not fail the execution: {failed}"
+    );
+
+    assert!(
+        failed.get("output").is_some_and(Value::is_null),
+        "process-exit failure unexpectedly retained output: {failed}"
+    );
+
+    let error_message = failed
+        .get("error_message")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            invalid_data(format!(
+                "process-exit failure did not persist an error: {failed}"
+            ))
+        })?;
+
+    assert!(
+        error_message.starts_with("MCP dispatch failed: could not initialize MCP client:"),
+        "unexpected process-exit error: {error_message}"
+    );
+
+    let events = load_audit_events(&router, execution_id).await?;
+
+    assert_event_type(&events, "policy.allowed");
+    assert_event_type(&events, "execution.started");
+    assert_event_type(&events, "execution.failed");
+
+    assert!(
+        !events.iter().any(|event| {
+            event.get("event_type").and_then(Value::as_str) == Some("execution.succeeded")
+        }),
+        "terminated transport unexpectedly recorded success: {events:?}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database and the built AgentGrid demo MCP server"]
+async fn malformed_mcp_protocol_response_marks_execution_as_failed() -> Result<(), Box<dyn Error>> {
+    let demo_path = required_env("AGENTGRID_DEMO_MCP_PATH")?;
+    let router = test_router().await?;
+
+    let (server_id, tools) =
+        register_demo_server(&router, &demo_path, "AgentGrid Malformed MCP E2E").await?;
+
+    let tool_id = tool_id_by_name(&tools, "echo")?;
+
+    create_tool_policy(
+        &router,
+        server_id,
+        tool_id,
+        "Allow malformed MCP protocol E2E",
+        "allow",
+    )
+    .await?;
+
+    let updated_server = expect_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v1/mcp-servers/{server_id}"),
+        Some(json!({
+            "configuration": {
+                "command": "/bin/sh",
+                "args": [
+                    "-c",
+                    "echo not-valid-json"
+                ],
+                "env": {},
+                "timeout_ms": 1000
+            }
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        updated_server
+            .pointer("/configuration/command")
+            .and_then(Value::as_str),
+        Some("/bin/sh"),
+        "malformed-protocol configuration was not persisted: {updated_server}"
+    );
+
+    let execution = create_execution(
+        &router,
+        server_id,
+        tool_id,
+        "agentgrid-malformed-protocol-e2e",
+        json!({
+            "message": "The MCP process must emit malformed protocol output"
+        }),
+    )
+    .await?;
+
+    assert_eq!(
+        execution.get("status").and_then(Value::as_str),
+        Some("pending")
+    );
+
+    let execution_id = id(&execution)?;
+
+    let failed = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        failed.get("status").and_then(Value::as_str),
+        Some("failed"),
+        "malformed MCP output did not fail the execution: {failed}"
+    );
+
+    assert!(
+        failed.get("output").is_some_and(Value::is_null),
+        "malformed MCP output unexpectedly persisted execution output: {failed}"
+    );
+
+    assert!(
+        failed
+            .get("completed_at")
+            .is_some_and(|value| !value.is_null()),
+        "malformed-protocol execution was not completed: {failed}"
+    );
+
+    let error_message = failed
+        .get("error_message")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            invalid_data(format!(
+                "malformed MCP output did not persist an error: {failed}"
+            ))
+        })?;
+
+    assert!(
+        error_message.starts_with("MCP dispatch failed: could not initialize MCP client:"),
+        "unexpected malformed-protocol error: {error_message}"
+    );
+
+    let events = load_audit_events(&router, execution_id).await?;
+
+    assert_event_type(&events, "policy.allowed");
+    assert_event_type(&events, "execution.started");
+    assert_event_type(&events, "execution.failed");
+
+    assert!(
+        !events.iter().any(|event| {
+            event.get("event_type").and_then(Value::as_str) == Some("execution.succeeded")
+        }),
+        "malformed transport unexpectedly recorded success: {events:?}"
+    );
+
+    Ok(())
+}
+
 async fn test_router() -> Result<Router, Box<dyn Error>> {
     let database_url = required_env("DATABASE_URL")?;
     let database = Database::connect(&database_url).await?;

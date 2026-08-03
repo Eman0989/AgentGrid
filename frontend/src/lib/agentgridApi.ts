@@ -107,6 +107,13 @@ export type Execution = {
   updated_at: string;
 };
 
+export type CreateExecutionInput = {
+  server_id: number;
+  tool_id: number;
+  requested_by: string;
+  input?: Record<string, unknown>;
+};
+
 export type DashboardSnapshot = {
   status: ApiStatus;
   servers: McpServer[];
@@ -230,6 +237,27 @@ export async function updatePolicy(
 export async function deletePolicy(policyId: number): Promise<void> {
   await requestJson<void>(`/api/v1/policies/${policyId}`, {
     method: "DELETE",
+  });
+}
+
+export async function createExecution(
+  input: CreateExecutionInput,
+): Promise<Execution> {
+  return requestJson<Execution>("/api/v1/executions", {
+    method: "POST",
+    body: input,
+  });
+}
+
+export async function getExecution(executionId: number): Promise<Execution> {
+  return requestJson<Execution>(`/api/v1/executions/${executionId}`);
+}
+
+export async function dispatchExecution(
+  executionId: number,
+): Promise<Execution> {
+  return requestJson<Execution>(`/api/v1/executions/${executionId}/dispatch`, {
+    method: "POST",
   });
 }
 

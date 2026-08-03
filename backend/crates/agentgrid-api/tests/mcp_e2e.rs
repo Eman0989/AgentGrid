@@ -1435,6 +1435,220 @@ async fn approval_decision_can_only_be_applied_once() -> Result<(), Box<dyn Erro
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database and the built AgentGrid demo MCP server"]
+async fn secret_refs_inject_only_referenced_values_without_leaking_them()
+-> Result<(), Box<dyn Error>> {
+    let database_url = required_env("DATABASE_URL")?;
+    let demo_path = required_env("AGENTGRID_DEMO_MCP_PATH")?;
+
+    if !Path::new(&demo_path).is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("demo MCP binary does not exist at {demo_path}"),
+        )
+        .into());
+    }
+
+    let router = test_router().await?;
+
+    let server = expect_json(
+        &router,
+        Method::POST,
+        "/api/v1/mcp-servers",
+        Some(json!({
+            "name": "AgentGrid Secret Security E2E",
+            "transport": "stdio",
+            "configuration": {
+                "command": demo_path,
+                "args": [],
+                "env": {},
+                "timeout_ms": 30000
+            },
+            "secret_refs": ["DATABASE_URL"],
+            "enabled": true
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+
+    assert_eq!(
+        server.pointer("/secret_refs/0").and_then(Value::as_str),
+        Some("DATABASE_URL"),
+        "the server should persist only the secret reference name"
+    );
+
+    assert!(
+        !serde_json::to_string(&server)?.contains(&database_url),
+        "the MCP server response exposed the resolved secret value"
+    );
+
+    let server_id = id(&server)?;
+
+    let tools = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/mcp-servers/{server_id}/discover-tools"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    let environment_tool_id = tool_id_by_name(&tools, "environment_variable_present")?;
+
+    create_tool_policy(
+        &router,
+        server_id,
+        environment_tool_id,
+        "Allow secret environment-presence checks",
+        "allow",
+    )
+    .await?;
+
+    let referenced_execution = create_execution(
+        &router,
+        server_id,
+        environment_tool_id,
+        "secret-security-e2e",
+        json!({
+            "name": "DATABASE_URL"
+        }),
+    )
+    .await?;
+
+    let referenced_execution_id = id(&referenced_execution)?;
+
+    let referenced_dispatch = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{referenced_execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        referenced_dispatch.get("status").and_then(Value::as_str),
+        Some("succeeded"),
+        "referenced-secret execution failed: {referenced_dispatch}"
+    );
+
+    let referenced_output = referenced_dispatch
+        .get("output")
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| {
+            invalid_data(format!(
+                "referenced-secret output was missing: \
+                 {referenced_dispatch}"
+            ))
+        })?;
+
+    let referenced_structured = referenced_output
+        .get("structuredContent")
+        .or_else(|| referenced_output.get("structured_content"))
+        .ok_or_else(|| {
+            invalid_data(format!(
+                "referenced-secret structured output was missing: \
+                 {referenced_output}"
+            ))
+        })?;
+
+    assert_eq!(
+        referenced_structured
+            .get("present")
+            .and_then(Value::as_bool),
+        Some(true),
+        "the referenced secret was not injected"
+    );
+
+    let referenced_events = load_audit_events(&router, referenced_execution_id).await?;
+
+    let referenced_payloads = serde_json::to_string(&json!({
+        "server": server,
+        "tools": tools,
+        "execution": referenced_execution,
+        "dispatch": referenced_dispatch,
+        "audit_events": referenced_events
+    }))?;
+
+    assert!(
+        !referenced_payloads.contains(&database_url),
+        "the resolved secret appeared in an API or audit payload"
+    );
+
+    let unreferenced_execution = create_execution(
+        &router,
+        server_id,
+        environment_tool_id,
+        "secret-security-e2e",
+        json!({
+            "name": "AGENTGRID_DEMO_MCP_PATH"
+        }),
+    )
+    .await?;
+
+    let unreferenced_execution_id = id(&unreferenced_execution)?;
+
+    let unreferenced_dispatch = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{unreferenced_execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        unreferenced_dispatch.get("status").and_then(Value::as_str),
+        Some("succeeded"),
+        "unreferenced-variable execution failed: \
+         {unreferenced_dispatch}"
+    );
+
+    let unreferenced_output = unreferenced_dispatch
+        .get("output")
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| {
+            invalid_data(format!(
+                "unreferenced-variable output was missing: \
+                 {unreferenced_dispatch}"
+            ))
+        })?;
+
+    let unreferenced_structured = unreferenced_output
+        .get("structuredContent")
+        .or_else(|| unreferenced_output.get("structured_content"))
+        .ok_or_else(|| {
+            invalid_data(format!(
+                "unreferenced-variable structured output was missing: \
+                 {unreferenced_output}"
+            ))
+        })?;
+
+    assert_eq!(
+        unreferenced_structured
+            .get("present")
+            .and_then(Value::as_bool),
+        Some(false),
+        "the child process inherited an unreferenced host variable"
+    );
+
+    let unreferenced_events = load_audit_events(&router, unreferenced_execution_id).await?;
+
+    let unreferenced_payloads = serde_json::to_string(&json!({
+        "execution": unreferenced_execution,
+        "dispatch": unreferenced_dispatch,
+        "audit_events": unreferenced_events
+    }))?;
+
+    assert!(
+        !unreferenced_payloads.contains(&database_url),
+        "the resolved secret leaked through another execution"
+    );
+
+    Ok(())
+}
+
 async fn test_router() -> Result<Router, Box<dyn Error>> {
     let database_url = required_env("DATABASE_URL")?;
     let database = Database::connect(&database_url).await?;

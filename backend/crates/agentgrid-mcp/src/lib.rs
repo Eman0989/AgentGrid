@@ -13,6 +13,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::{process::Command, time::timeout};
 
+mod secrets;
+
+use secrets::resolve_secret_environment;
+pub use secrets::validate_secret_refs;
+
 /// Default timeout used for MCP initialization and tool calls.
 pub const DEFAULT_STDIO_TIMEOUT_MS: u64 = 30_000;
 
@@ -166,6 +171,7 @@ pub struct DiscoveredTool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpDispatchError {
     InvalidConfiguration(String),
+    SecretUnavailable(String),
     InvalidToolCall(String),
     InvalidToolDefinition(String),
     Spawn(String),
@@ -185,6 +191,12 @@ impl Display for McpDispatchError {
         match self {
             Self::InvalidConfiguration(message) => {
                 write!(formatter, "invalid MCP server configuration: {message}")
+            }
+            Self::SecretUnavailable(name) => {
+                write!(
+                    formatter,
+                    "required MCP secret environment variable {name} is unavailable"
+                )
             }
             Self::InvalidToolCall(message) => {
                 write!(formatter, "invalid MCP tool call: {message}")
@@ -223,6 +235,31 @@ impl Display for McpDispatchError {
 
 impl Error for McpDispatchError {}
 
+fn configure_child_process_environment(
+    command: &mut Command,
+    configured_environment: &BTreeMap<String, String>,
+    secret_environment: &BTreeMap<String, String>,
+) {
+    // MCP child processes must not inherit arbitrary AgentGrid secrets.
+    command.env_clear();
+
+    // Preserve executable lookup without exposing the rest of the host
+    // environment.
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+
+    #[cfg(windows)]
+    for name in ["SystemRoot", "COMSPEC", "PATHEXT"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+
+    command.envs(configured_environment);
+    command.envs(secret_environment);
+}
+
 /// Starts one stdio MCP server, performs one tool call, and
 /// shuts the server down.
 ///
@@ -231,16 +268,18 @@ impl Error for McpDispatchError {}
 /// after lifecycle dispatch is working end to end.
 pub async fn call_stdio_tool(
     configuration: &Value,
+    secret_refs: &Value,
     request: &ToolCallRequest,
 ) -> Result<McpCallOutcome, McpDispatchError> {
     let configuration = StdioServerConfig::from_value(configuration)?;
+    let secret_environment = resolve_secret_environment(secret_refs, &configuration.env)?;
 
     let operation_timeout = Duration::from_millis(configuration.timeout_ms);
 
     let mut command = Command::new(&configuration.command);
 
     command.args(&configuration.args);
-    command.envs(&configuration.env);
+    configure_child_process_environment(&mut command, &configuration.env, &secret_environment);
 
     if let Some(cwd) = &configuration.cwd {
         command.current_dir(cwd);
@@ -302,13 +341,15 @@ pub async fn call_stdio_tool(
 /// and shuts the server down.
 pub async fn discover_stdio_tools(
     configuration: &Value,
+    secret_refs: &Value,
 ) -> Result<Vec<DiscoveredTool>, McpDispatchError> {
     let configuration = StdioServerConfig::from_value(configuration)?;
+    let secret_environment = resolve_secret_environment(secret_refs, &configuration.env)?;
     let operation_timeout = Duration::from_millis(configuration.timeout_ms);
 
     let mut command = Command::new(&configuration.command);
     command.args(&configuration.args);
-    command.envs(&configuration.env);
+    configure_child_process_environment(&mut command, &configuration.env, &secret_environment);
 
     if let Some(cwd) = &configuration.cwd {
         command.current_dir(cwd);

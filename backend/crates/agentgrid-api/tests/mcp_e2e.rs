@@ -180,6 +180,570 @@ async fn real_stdio_mcp_dispatch_succeeds_end_to_end() -> Result<(), Box<dyn Err
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database and the built AgentGrid demo MCP server"]
+async fn deny_policy_blocks_execution_before_dispatch() -> Result<(), Box<dyn Error>> {
+    let demo_path = required_env("AGENTGRID_DEMO_MCP_PATH")?;
+    let router = test_router().await?;
+
+    let (server_id, tools) =
+        register_demo_server(&router, &demo_path, "AgentGrid MCP Deny E2E").await?;
+
+    let tool_id = tool_id_by_name(&tools, "echo")?;
+
+    let policy_id =
+        create_tool_policy(&router, server_id, tool_id, "Deny MCP E2E echo", "deny").await?;
+
+    let execution = create_execution(
+        &router,
+        server_id,
+        tool_id,
+        "agentgrid-deny-e2e",
+        json!({
+            "message": "This request must not reach the MCP process"
+        }),
+    )
+    .await?;
+
+    assert_eq!(
+        execution.get("status").and_then(Value::as_str),
+        Some("denied"),
+        "deny policy did not block the execution: {execution}"
+    );
+
+    assert_eq!(
+        execution.get("policy_id").and_then(Value::as_i64),
+        Some(policy_id)
+    );
+
+    assert!(
+        execution
+            .get("completed_at")
+            .is_some_and(|value| !value.is_null()),
+        "denied execution did not receive a completion timestamp: {execution}"
+    );
+
+    assert!(
+        execution
+            .get("error_message")
+            .and_then(Value::as_str)
+            .is_some_and(|message| message.contains("denied")),
+        "deny reason was not persisted: {execution}"
+    );
+
+    let execution_id = id(&execution)?;
+
+    let conflict = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{execution_id}/dispatch"),
+        None,
+        StatusCode::CONFLICT,
+    )
+    .await?;
+
+    assert_eq!(
+        conflict.get("code").and_then(Value::as_str),
+        Some("conflict")
+    );
+
+    let events = load_audit_events(&router, execution_id).await?;
+
+    assert_event_type(&events, "policy.denied");
+
+    assert!(
+        !events.iter().any(|event| {
+            event.get("event_type").and_then(Value::as_str) == Some("execution.started")
+        }),
+        "a denied execution unexpectedly started: {events:?}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database and the built AgentGrid demo MCP server"]
+async fn approval_policy_supports_approval_and_rejection() -> Result<(), Box<dyn Error>> {
+    let demo_path = required_env("AGENTGRID_DEMO_MCP_PATH")?;
+    let router = test_router().await?;
+
+    let (server_id, tools) =
+        register_demo_server(&router, &demo_path, "AgentGrid MCP Approval E2E").await?;
+
+    let tool_id = tool_id_by_name(&tools, "echo")?;
+
+    let policy_id = create_tool_policy(
+        &router,
+        server_id,
+        tool_id,
+        "Require approval for MCP E2E echo",
+        "require_approval",
+    )
+    .await?;
+
+    let approved_execution = create_execution(
+        &router,
+        server_id,
+        tool_id,
+        "agentgrid-approval-e2e",
+        json!({
+            "message": "Approved MCP request"
+        }),
+    )
+    .await?;
+
+    assert_eq!(
+        approved_execution.get("status").and_then(Value::as_str),
+        Some("awaiting_approval")
+    );
+
+    assert_eq!(
+        approved_execution.get("policy_id").and_then(Value::as_i64),
+        Some(policy_id)
+    );
+
+    let approved_execution_id = id(&approved_execution)?;
+
+    let pending_approval = expect_json(
+        &router,
+        Method::GET,
+        &format!("/api/v1/executions/{approved_execution_id}/approval"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        pending_approval.get("status").and_then(Value::as_str),
+        Some("pending")
+    );
+
+    let approved = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{approved_execution_id}/approval/decision"),
+        Some(json!({
+            "decision": "approved",
+            "decided_by": "agentgrid-e2e-reviewer",
+            "decision_reason": "Approved by the deterministic E2E test"
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        approved.get("status").and_then(Value::as_str),
+        Some("approved")
+    );
+
+    let pending_execution = expect_json(
+        &router,
+        Method::GET,
+        &format!("/api/v1/executions/{approved_execution_id}"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        pending_execution.get("status").and_then(Value::as_str),
+        Some("pending")
+    );
+
+    let dispatched = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{approved_execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        dispatched.get("status").and_then(Value::as_str),
+        Some("succeeded"),
+        "approved execution did not dispatch successfully: {dispatched}"
+    );
+
+    let approved_events = load_audit_events(&router, approved_execution_id).await?;
+
+    assert_event_type(&approved_events, "approval.requested");
+    assert_event_type(&approved_events, "approval.approved");
+    assert_event_type(&approved_events, "execution.started");
+    assert_event_type(&approved_events, "execution.succeeded");
+
+    let rejected_execution = create_execution(
+        &router,
+        server_id,
+        tool_id,
+        "agentgrid-rejection-e2e",
+        json!({
+            "message": "Rejected MCP request"
+        }),
+    )
+    .await?;
+
+    assert_eq!(
+        rejected_execution.get("status").and_then(Value::as_str),
+        Some("awaiting_approval")
+    );
+
+    let rejected_execution_id = id(&rejected_execution)?;
+    let rejection_reason = "Rejected by the deterministic E2E reviewer";
+
+    let rejected = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{rejected_execution_id}/approval/decision"),
+        Some(json!({
+            "decision": "rejected",
+            "decided_by": "agentgrid-e2e-reviewer",
+            "decision_reason": rejection_reason
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        rejected.get("status").and_then(Value::as_str),
+        Some("rejected")
+    );
+
+    let denied_execution = expect_json(
+        &router,
+        Method::GET,
+        &format!("/api/v1/executions/{rejected_execution_id}"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        denied_execution.get("status").and_then(Value::as_str),
+        Some("denied")
+    );
+
+    assert_eq!(
+        denied_execution
+            .get("error_message")
+            .and_then(Value::as_str),
+        Some(rejection_reason)
+    );
+
+    expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{rejected_execution_id}/dispatch"),
+        None,
+        StatusCode::CONFLICT,
+    )
+    .await?;
+
+    let rejected_events = load_audit_events(&router, rejected_execution_id).await?;
+
+    assert_event_type(&rejected_events, "approval.requested");
+    assert_event_type(&rejected_events, "approval.rejected");
+
+    assert!(
+        !rejected_events.iter().any(|event| {
+            event.get("event_type").and_then(Value::as_str) == Some("execution.started")
+        }),
+        "a rejected execution unexpectedly started: {rejected_events:?}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database and the built AgentGrid demo MCP server"]
+async fn mcp_tool_error_marks_execution_as_failed() -> Result<(), Box<dyn Error>> {
+    let demo_path = required_env("AGENTGRID_DEMO_MCP_PATH")?;
+    let router = test_router().await?;
+
+    let (server_id, tools) =
+        register_demo_server(&router, &demo_path, "AgentGrid MCP Failure E2E").await?;
+
+    let tool_id = tool_id_by_name(&tools, "return_error")?;
+
+    create_tool_policy(
+        &router,
+        server_id,
+        tool_id,
+        "Allow MCP E2E error tool",
+        "allow",
+    )
+    .await?;
+
+    let execution = create_execution(
+        &router,
+        server_id,
+        tool_id,
+        "agentgrid-failure-e2e",
+        json!({
+            "message": "Deterministic MCP tool error"
+        }),
+    )
+    .await?;
+
+    assert_eq!(
+        execution.get("status").and_then(Value::as_str),
+        Some("pending")
+    );
+
+    let execution_id = id(&execution)?;
+
+    let failed = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        failed.get("status").and_then(Value::as_str),
+        Some("failed"),
+        "tool-level MCP error did not fail the execution: {failed}"
+    );
+
+    assert!(
+        failed.get("output").is_some_and(Value::is_null),
+        "failed execution unexpectedly retained output: {failed}"
+    );
+
+    assert_eq!(
+        failed.get("error_message").and_then(Value::as_str),
+        Some("MCP tool returned an error response")
+    );
+
+    assert!(
+        failed
+            .get("completed_at")
+            .is_some_and(|value| !value.is_null())
+    );
+
+    let events = load_audit_events(&router, execution_id).await?;
+
+    assert_event_type(&events, "policy.allowed");
+    assert_event_type(&events, "execution.started");
+    assert_event_type(&events, "execution.failed");
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database and the built AgentGrid demo MCP server"]
+async fn invalid_tool_input_is_rejected_before_execution_creation() -> Result<(), Box<dyn Error>> {
+    let demo_path = required_env("AGENTGRID_DEMO_MCP_PATH")?;
+    let router = test_router().await?;
+
+    let (server_id, tools) =
+        register_demo_server(&router, &demo_path, "AgentGrid MCP Validation E2E").await?;
+
+    let tool_id = tool_id_by_name(&tools, "echo")?;
+
+    create_tool_policy(
+        &router,
+        server_id,
+        tool_id,
+        "Allow MCP E2E validation tool",
+        "allow",
+    )
+    .await?;
+
+    let requested_by = "agentgrid-invalid-input-e2e";
+
+    let error = expect_json(
+        &router,
+        Method::POST,
+        "/api/v1/executions",
+        Some(json!({
+            "server_id": server_id,
+            "tool_id": tool_id,
+            "requested_by": requested_by,
+            "input": {}
+        })),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await?;
+
+    assert_eq!(
+        error.get("code").and_then(Value::as_str),
+        Some("invalid_request")
+    );
+
+    let executions = expect_json(
+        &router,
+        Method::GET,
+        "/api/v1/executions?limit=100",
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    let executions = executions.as_array().ok_or_else(|| {
+        invalid_data(format!(
+            "execution-list response was not an array: {executions}"
+        ))
+    })?;
+
+    assert!(
+        executions.iter().all(|execution| {
+            execution.get("requested_by").and_then(Value::as_str) != Some(requested_by)
+        }),
+        "invalid input unexpectedly created an execution: {executions:?}"
+    );
+
+    Ok(())
+}
+
+async fn test_router() -> Result<Router, Box<dyn Error>> {
+    let database_url = required_env("DATABASE_URL")?;
+    let database = Database::connect(&database_url).await?;
+    database.run_migrations().await?;
+
+    Ok(app(AppState::new(database)))
+}
+
+async fn register_demo_server(
+    router: &Router,
+    demo_path: &str,
+    name: &str,
+) -> Result<(i64, Value), Box<dyn Error>> {
+    if !Path::new(demo_path).is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("demo MCP binary does not exist at {demo_path}"),
+        )
+        .into());
+    }
+
+    let server = expect_json(
+        router,
+        Method::POST,
+        "/api/v1/mcp-servers",
+        Some(json!({
+            "name": name,
+            "transport": "stdio",
+            "configuration": {
+                "command": demo_path,
+                "args": [],
+                "env": {},
+                "timeout_ms": 30000
+            },
+            "secret_refs": [],
+            "enabled": true
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+
+    let server_id = id(&server)?;
+
+    let tools = expect_json(
+        router,
+        Method::POST,
+        &format!("/api/v1/mcp-servers/{server_id}/discover-tools"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    Ok((server_id, tools))
+}
+
+fn tool_id_by_name(tools: &Value, name: &str) -> Result<i64, Box<dyn Error>> {
+    let tool = tools
+        .as_array()
+        .and_then(|tools| {
+            tools
+                .iter()
+                .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
+        })
+        .ok_or_else(|| invalid_data(format!("tool {name} was not discovered: {tools}")))?;
+
+    id(tool)
+}
+
+async fn create_tool_policy(
+    router: &Router,
+    server_id: i64,
+    tool_id: i64,
+    name: &str,
+    effect: &str,
+) -> Result<i64, Box<dyn Error>> {
+    let policy = expect_json(
+        router,
+        Method::POST,
+        "/api/v1/policies",
+        Some(json!({
+            "name": name,
+            "scope_kind": "tool",
+            "server_id": server_id,
+            "tool_id": tool_id,
+            "effect": effect,
+            "priority": 1,
+            "conditions": {},
+            "enabled": true
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+
+    id(&policy)
+}
+
+async fn create_execution(
+    router: &Router,
+    server_id: i64,
+    tool_id: i64,
+    requested_by: &str,
+    input: Value,
+) -> Result<Value, Box<dyn Error>> {
+    expect_json(
+        router,
+        Method::POST,
+        "/api/v1/executions",
+        Some(json!({
+            "server_id": server_id,
+            "tool_id": tool_id,
+            "requested_by": requested_by,
+            "input": input
+        })),
+        StatusCode::CREATED,
+    )
+    .await
+}
+
+async fn load_audit_events(
+    router: &Router,
+    execution_id: i64,
+) -> Result<Vec<Value>, Box<dyn Error>> {
+    let payload = expect_json(
+        router,
+        Method::GET,
+        &format!("/api/v1/executions/{execution_id}/audit-events"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    payload
+        .as_array()
+        .cloned()
+        .ok_or_else(|| invalid_data(format!("audit-event response was not an array: {payload}")))
+}
+
+fn assert_event_type(events: &[Value], expected: &str) {
+    assert!(
+        events
+            .iter()
+            .any(|event| { event.get("event_type").and_then(Value::as_str) == Some(expected) }),
+        "missing audit event {expected}: {events:?}"
+    );
+}
+
 async fn expect_json(
     router: &Router,
     method: Method,

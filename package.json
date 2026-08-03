@@ -15,6 +15,8 @@
     "backend:clippy": "cargo clippy --manifest-path backend/Cargo.toml --workspace --all-targets --all-features -- -D warnings",
     "verify": "npm run build && npm run backend:fmt && npm run backend:clippy && npm run backend:test",
     "demo:build": "cargo build --manifest-path backend/Cargo.toml -p agentgrid-mcp --bin agentgrid-demo-mcp",
-    "demo:path": "node -p \"require('node:path').resolve('backend/target/debug/agentgrid-demo-mcp')\""
+    "demo:path": "node -p \"require('node:path').resolve('backend/target/debug/agentgrid-demo-mcp')\"",
+    "test:integration": "bash scripts/run-db-integration-tests.sh",
+    "test:integration:ci": "cargo test --manifest-path backend/Cargo.toml -p agentgrid-db --test control_plane_repository -- --ignored --test-threads=1"
   }
 }

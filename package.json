@@ -13,6 +13,8 @@
     "backend:test": "cargo test --manifest-path backend/Cargo.toml --workspace",
     "backend:fmt": "cargo fmt --manifest-path backend/Cargo.toml --all -- --check",
     "backend:clippy": "cargo clippy --manifest-path backend/Cargo.toml --workspace --all-targets --all-features -- -D warnings",
-    "verify": "npm run build && npm run backend:fmt && npm run backend:clippy && npm run backend:test"
+    "verify": "npm run build && npm run backend:fmt && npm run backend:clippy && npm run backend:test",
+    "demo:build": "cargo build --manifest-path backend/Cargo.toml -p agentgrid-mcp --bin agentgrid-demo-mcp",
+    "demo:path": "node -p \"require('node:path').resolve('backend/target/debug/agentgrid-demo-mcp')\""
   }
 }

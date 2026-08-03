@@ -9,9 +9,17 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-rmcp = { version = "2.2.0", default-features = false, features = ["client", "transport-child-process"] }
+rmcp = { version = "2.2.0", default-features = false, features = [
+    "client",
+    "server",
+    "macros",
+    "schemars",
+    "transport-child-process",
+    "transport-io",
+] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+schemars = { version = "1.2.2", features = ["derive"] }
 tokio = { version = "1.53.1", features = ["macros", "process", "rt-multi-thread", "time"] }
 
 [lints]

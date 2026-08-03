@@ -63,3 +63,6 @@ jobs:
 
       - name: Run PostgreSQL integration tests
         run: npm run test:integration:ci
+
+      - name: Run MCP end-to-end tests
+        run: npm run test:mcp:e2e:ci

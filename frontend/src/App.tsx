@@ -45,6 +45,7 @@ import {
 import * as THREE from 'three'
 
 import McpServerManagement from './components/McpServerManagement'
+import McpSessionObservability from './components/McpSessionObservability'
 import { ExecutionDispatchManagement } from './components/ExecutionDispatchManagement'
 import { PolicyApprovalManagement } from './components/PolicyApprovalManagement'
 import SplashOverlay from './components/SplashOverlay'
@@ -3078,6 +3079,7 @@ function AgentGridLogo({ compact = false }: { compact?: boolean }) {
 
 type DashboardSection =
   | "overview"
+  | "operations"
   | "agents"
   | "executions"
   | "policies"
@@ -3096,6 +3098,11 @@ const dashboardNavigationItems = [
     id: "overview",
     label: "Overview",
     icon: LayoutDashboard,
+  },
+  {
+    id: "operations",
+    label: "Operations",
+    icon: Activity,
   },
   {
     id: "agents",
@@ -3138,6 +3145,12 @@ const dashboardSectionCopy: Record<
     subtitle:
       "Live infrastructure, policy, and execution health.",
   },
+  operations: {
+    eyebrow: "Runtime observability",
+    title: "Operations",
+    subtitle:
+      "Inspect persistent MCP session health and lifecycle activity.",
+  },
   agents: {
     eyebrow: "Agent registry",
     title: "Agents",
@@ -3179,12 +3192,17 @@ function DashboardScreen() {
 
   const [dashboardError, setDashboardError] = useState<string | null>(null);
 
+  const [dashboardRefreshing, setDashboardRefreshing] =
+    useState(false);
+
   const [dashboardUpdatedAt, setDashboardUpdatedAt] = useState<Date | null>(
     null,
   );
 
   const refreshDashboard = useCallback(
     async (signal?: AbortSignal) => {
+      setDashboardRefreshing(true)
+
       try {
         const snapshot =
           await loadDashboardSnapshot(signal)
@@ -3206,6 +3224,10 @@ function DashboardScreen() {
             ? error.message
             : "Unable to load AgentGrid dashboard data",
         )
+      } finally {
+        if (!signal?.aborted) {
+          setDashboardRefreshing(false)
+        }
       }
     },
     [],
@@ -3886,6 +3908,21 @@ function DashboardScreen() {
             </motion.section>
 
               </>
+            ) : activeSection === "operations" ? (
+              <McpSessionObservability
+                snapshot={
+                  dashboardSnapshot?.mcpSessions ?? null
+                }
+                servers={
+                  dashboardSnapshot?.servers ?? []
+                }
+                error={dashboardError}
+                updatedAt={dashboardUpdatedAt}
+                refreshing={dashboardRefreshing}
+                onRefresh={() =>
+                  refreshDashboard()
+                }
+              />
             ) : activeSection === "executions" ? (
               <ExecutionDispatchManagement
                 servers={

@@ -2,14 +2,18 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::Arc,
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use rmcp::{
     RoleClient, ServiceExt, model::CallToolRequestParams, service::RunningService,
     transport::TokioChildProcess,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::{process::Command, sync::Mutex, time::timeout};
 
@@ -38,9 +42,67 @@ impl SessionFingerprint {
 struct ActiveStdioSession {
     fingerprint: SessionFingerprint,
     service: RunningService<RoleClient, ()>,
+    generation: u64,
+    started_at_unix_ms: u64,
+    last_used_at_unix_ms: u64,
+    operation_count: u64,
 }
 
 type SharedSession = Arc<Mutex<Option<ActiveStdioSession>>>;
+
+#[derive(Debug, Default)]
+struct SessionLifecycleCounters {
+    starts: AtomicU64,
+    reuses: AtomicU64,
+    invalidations: AtomicU64,
+    crashes: AtomicU64,
+    timeouts: AtomicU64,
+}
+
+impl SessionLifecycleCounters {
+    fn snapshot(&self) -> StdioSessionCountersSnapshot {
+        StdioSessionCountersSnapshot {
+            starts: self.starts.load(Ordering::Relaxed),
+            reuses: self.reuses.load(Ordering::Relaxed),
+            invalidations: self.invalidations.load(Ordering::Relaxed),
+            crashes: self.crashes.load(Ordering::Relaxed),
+            timeouts: self.timeouts.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Safe operational information about one persistent MCP session.
+///
+/// Configuration, command arguments, environment values, working
+/// directories, and secret values are intentionally excluded.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StdioSessionSnapshot {
+    pub server_id: i64,
+    pub state: String,
+    pub generation: u64,
+    pub started_at_unix_ms: u64,
+    pub last_used_at_unix_ms: u64,
+    pub operation_count: u64,
+}
+
+/// Aggregate lifecycle counters for persistent MCP sessions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StdioSessionCountersSnapshot {
+    pub starts: u64,
+    pub reuses: u64,
+    pub invalidations: u64,
+    pub crashes: u64,
+    pub timeouts: u64,
+}
+
+/// Safe operational snapshot of the persistent-session manager.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StdioSessionManagerSnapshot {
+    pub tracked_slots: usize,
+    pub active_sessions: usize,
+    pub counters: StdioSessionCountersSnapshot,
+    pub sessions: Vec<StdioSessionSnapshot>,
+}
 
 /// Owns reusable stdio MCP sessions by database server identifier.
 ///
@@ -49,6 +111,8 @@ type SharedSession = Arc<Mutex<Option<ActiveStdioSession>>>;
 #[derive(Debug, Clone, Default)]
 pub struct StdioSessionManager {
     sessions: Arc<Mutex<HashMap<i64, SharedSession>>>,
+    next_generation: Arc<AtomicU64>,
+    counters: Arc<SessionLifecycleCounters>,
 }
 
 impl StdioSessionManager {
@@ -79,6 +143,61 @@ impl StdioSessionManager {
         active_count
     }
 
+    /// Returns a safe operational snapshot of tracked sessions.
+    pub async fn snapshot(&self) -> StdioSessionManagerSnapshot {
+        let (tracked_slots, slots) = {
+            let sessions = self.sessions.lock().await;
+
+            (
+                sessions.len(),
+                sessions
+                    .iter()
+                    .map(|(server_id, session)| (*server_id, Arc::clone(session)))
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        let mut snapshots = Vec::new();
+
+        for (server_id, session) in slots {
+            let session = session.lock().await;
+
+            let Some(active) = session.as_ref() else {
+                continue;
+            };
+
+            let state = if active.service.is_closed() || active.service.peer().is_transport_closed()
+            {
+                "closed"
+            } else {
+                "active"
+            };
+
+            snapshots.push(StdioSessionSnapshot {
+                server_id,
+                state: state.to_owned(),
+                generation: active.generation,
+                started_at_unix_ms: active.started_at_unix_ms,
+                last_used_at_unix_ms: active.last_used_at_unix_ms,
+                operation_count: active.operation_count,
+            });
+        }
+
+        snapshots.sort_by_key(|snapshot| snapshot.server_id);
+
+        let active_sessions = snapshots
+            .iter()
+            .filter(|snapshot| snapshot.state == "active")
+            .count();
+
+        StdioSessionManagerSnapshot {
+            tracked_slots,
+            active_sessions,
+            counters: self.counters.snapshot(),
+            sessions: snapshots,
+        }
+    }
+
     /// Calls one tool through a reusable stdio MCP session.
     ///
     /// Failed or timed-out calls are never retried automatically because
@@ -100,16 +219,25 @@ impl StdioSessionManager {
         let session = self.session_slot(server_id).await;
         let mut session = session.lock().await;
 
-        prepare_session(&mut session, fingerprint, &configuration, secret_refs).await?;
+        prepare_session(
+            &mut session,
+            fingerprint,
+            &configuration,
+            secret_refs,
+            &self.next_generation,
+            &self.counters,
+            server_id,
+        )
+        .await?;
 
-        let peer = session
-            .as_ref()
-            .ok_or_else(|| {
-                McpDispatchError::Initialize("persistent MCP session was not created".to_owned())
-            })?
-            .service
-            .peer()
-            .clone();
+        let active = session.as_mut().ok_or_else(|| {
+            McpDispatchError::Initialize("persistent MCP session was not created".to_owned())
+        })?;
+
+        active.last_used_at_unix_ms = unix_time_ms();
+        active.operation_count = active.operation_count.saturating_add(1);
+
+        let peer = active.service.peer().clone();
 
         let parameters = CallToolRequestParams::new(request.name.clone())
             .with_arguments(request.arguments.clone());
@@ -118,6 +246,15 @@ impl StdioSessionManager {
 
         let result = match call_result {
             Err(_) => {
+                self.counters.timeouts.fetch_add(1, Ordering::Relaxed);
+
+                tracing::warn!(
+                    server_id,
+                    stage = "tool call",
+                    timeout_ms = configuration.timeout_ms,
+                    "persistent MCP operation timed out"
+                );
+
                 discard_active_session(&mut session).await;
 
                 return Err(McpDispatchError::Timeout {
@@ -127,6 +264,13 @@ impl StdioSessionManager {
             }
             Ok(Err(error)) => {
                 if peer.is_transport_closed() {
+                    self.counters.crashes.fetch_add(1, Ordering::Relaxed);
+
+                    tracing::warn!(
+                        server_id,
+                        "persistent MCP transport closed during tool call"
+                    );
+
                     discard_active_session(&mut session).await;
                 }
 
@@ -160,21 +304,39 @@ impl StdioSessionManager {
         let session = self.session_slot(server_id).await;
         let mut session = session.lock().await;
 
-        prepare_session(&mut session, fingerprint, &configuration, secret_refs).await?;
+        prepare_session(
+            &mut session,
+            fingerprint,
+            &configuration,
+            secret_refs,
+            &self.next_generation,
+            &self.counters,
+            server_id,
+        )
+        .await?;
 
-        let peer = session
-            .as_ref()
-            .ok_or_else(|| {
-                McpDispatchError::Initialize("persistent MCP session was not created".to_owned())
-            })?
-            .service
-            .peer()
-            .clone();
+        let active = session.as_mut().ok_or_else(|| {
+            McpDispatchError::Initialize("persistent MCP session was not created".to_owned())
+        })?;
+
+        active.last_used_at_unix_ms = unix_time_ms();
+        active.operation_count = active.operation_count.saturating_add(1);
+
+        let peer = active.service.peer().clone();
 
         let list_result = timeout(operation_timeout, peer.list_all_tools()).await;
 
         let tools = match list_result {
             Err(_) => {
+                self.counters.timeouts.fetch_add(1, Ordering::Relaxed);
+
+                tracing::warn!(
+                    server_id,
+                    stage = "tool discovery",
+                    timeout_ms = configuration.timeout_ms,
+                    "persistent MCP operation timed out"
+                );
+
                 discard_active_session(&mut session).await;
 
                 return Err(McpDispatchError::Timeout {
@@ -184,6 +346,13 @@ impl StdioSessionManager {
             }
             Ok(Err(error)) => {
                 if peer.is_transport_closed() {
+                    self.counters.crashes.fetch_add(1, Ordering::Relaxed);
+
+                    tracing::warn!(
+                        server_id,
+                        "persistent MCP transport closed during discovery"
+                    );
+
                     discard_active_session(&mut session).await;
                 }
 
@@ -204,6 +373,10 @@ impl StdioSessionManager {
         let Some(session) = session else {
             return Ok(false);
         };
+
+        self.counters.invalidations.fetch_add(1, Ordering::Relaxed);
+
+        tracing::info!(server_id, "persistent MCP session invalidated");
 
         close_session(session).await?;
 
@@ -258,27 +431,57 @@ async fn prepare_session(
     fingerprint: SessionFingerprint,
     configuration: &StdioServerConfig,
     secret_refs: &Value,
+    next_generation: &AtomicU64,
+    counters: &SessionLifecycleCounters,
+    server_id: i64,
 ) -> Result<(), McpDispatchError> {
+    let closed_transport = session.as_ref().is_some_and(|active| {
+        active.service.is_closed() || active.service.peer().is_transport_closed()
+    });
+
     let requires_replacement = match session.as_ref() {
-        Some(active) => {
-            active.fingerprint != fingerprint
-                || active.service.is_closed()
-                || active.service.peer().is_transport_closed()
-        }
+        Some(active) => active.fingerprint != fingerprint || closed_transport,
         None => false,
     };
 
     if requires_replacement {
+        if closed_transport {
+            counters.crashes.fetch_add(1, Ordering::Relaxed);
+
+            tracing::warn!(server_id, "closed persistent MCP transport detected");
+        }
+
         close_active_session(session).await?;
     }
 
     if session.is_none() {
         let service = start_stdio_session(configuration, secret_refs).await?;
 
+        let started_at_unix_ms = unix_time_ms();
+        let generation = next_generation
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+
         *session = Some(ActiveStdioSession {
             fingerprint,
             service,
+            generation,
+            started_at_unix_ms,
+            last_used_at_unix_ms: started_at_unix_ms,
+            operation_count: 0,
         });
+
+        counters.starts.fetch_add(1, Ordering::Relaxed);
+
+        tracing::info!(server_id, generation, "persistent MCP session started");
+    } else if let Some(active) = session.as_ref() {
+        counters.reuses.fetch_add(1, Ordering::Relaxed);
+
+        tracing::debug!(
+            server_id,
+            generation = active.generation,
+            "persistent MCP session reused"
+        );
     }
 
     Ok(())
@@ -313,6 +516,15 @@ async fn start_stdio_session(
         Ok(Err(error)) => Err(McpDispatchError::Initialize(error.to_string())),
         Ok(Ok(service)) => Ok(service),
     }
+}
+
+fn unix_time_ms() -> u64 {
+    let milliseconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+
+    u64::try_from(milliseconds).unwrap_or(u64::MAX)
 }
 
 fn convert_discovered_tools(
@@ -395,6 +607,18 @@ mod tests {
         let manager = StdioSessionManager::new();
 
         assert_eq!(manager.session_count().await, 0);
+
+        let snapshot = manager.snapshot().await;
+
+        assert_eq!(snapshot.tracked_slots, 0);
+        assert_eq!(snapshot.active_sessions, 0);
+        assert_eq!(snapshot.counters.starts, 0);
+        assert_eq!(snapshot.counters.reuses, 0);
+        assert_eq!(snapshot.counters.invalidations, 0);
+        assert_eq!(snapshot.counters.crashes, 0);
+        assert_eq!(snapshot.counters.timeouts, 0);
+        assert!(snapshot.sessions.is_empty());
+
         assert_eq!(manager.shutdown_all().await?, 0);
 
         Ok(())

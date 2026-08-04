@@ -18,7 +18,10 @@ mod session_manager;
 
 use secrets::resolve_secret_environment;
 pub use secrets::validate_secret_refs;
-pub use session_manager::StdioSessionManager;
+pub use session_manager::{
+    StdioSessionCountersSnapshot, StdioSessionManager, StdioSessionManagerSnapshot,
+    StdioSessionSnapshot,
+};
 
 /// Default timeout used for MCP initialization and tool calls.
 pub const DEFAULT_STDIO_TIMEOUT_MS: u64 = 30_000;

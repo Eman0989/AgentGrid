@@ -30,10 +30,23 @@ async fn main() -> Result<(), DynError> {
     info!(%address, "AgentGrid API listening");
 
     let state = AppState::new(database);
+    let mcp_sessions = state.mcp_sessions().clone();
 
     axum::serve(listener, app(state))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+
+    match mcp_sessions.shutdown_all().await {
+        Ok(stopped_sessions) => {
+            info!(stopped_sessions, "persistent MCP sessions stopped");
+        }
+        Err(error) => {
+            error!(
+                %error,
+                "failed to stop every persistent MCP session"
+            );
+        }
+    }
 
     Ok(())
 }

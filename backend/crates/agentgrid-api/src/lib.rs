@@ -2,6 +2,7 @@
 
 use agentgrid_core::ExecutionState;
 use agentgrid_db::{ControlPlaneRepository, Database};
+use agentgrid_mcp::StdioSessionManager;
 use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
 use serde::{Deserialize, Serialize};
 use tower_http::trace::TraceLayer;
@@ -25,6 +26,7 @@ pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8080";
 #[derive(Debug, Clone)]
 pub struct AppState {
     database: Option<Database>,
+    mcp_sessions: StdioSessionManager,
 }
 
 impl AppState {
@@ -33,13 +35,23 @@ impl AppState {
     pub fn new(database: Database) -> Self {
         Self {
             database: Some(database),
+            mcp_sessions: StdioSessionManager::new(),
         }
     }
 
     /// Creates application state without a database for isolated route tests.
     #[must_use]
-    pub const fn without_database() -> Self {
-        Self { database: None }
+    pub fn without_database() -> Self {
+        Self {
+            database: None,
+            mcp_sessions: StdioSessionManager::new(),
+        }
+    }
+
+    /// Returns the shared stdio MCP session manager.
+    #[must_use]
+    pub const fn mcp_sessions(&self) -> &StdioSessionManager {
+        &self.mcp_sessions
     }
 
     pub(crate) fn repository(&self) -> Result<ControlPlaneRepository, ApiError> {

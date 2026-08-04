@@ -24,6 +24,9 @@ struct AddNumbersInput {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct ProcessIdentityInput {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct ErrorInput {
     /// Safe error message returned to the caller.
     message: String,
@@ -65,6 +68,24 @@ impl AgentGridDemoServer {
         CallToolResult::structured(json!({
             "present": std::env::var_os(name).is_some(),
         }))
+    }
+
+    #[tool(description = "Return the current MCP child process identifier")]
+    fn process_identity(
+        &self,
+        Parameters(ProcessIdentityInput {}): Parameters<ProcessIdentityInput>,
+    ) -> CallToolResult {
+        CallToolResult::structured(json!({
+            "pid": std::process::id(),
+        }))
+    }
+
+    #[tool(description = "Terminate the current demo MCP child process")]
+    fn terminate_process(
+        &self,
+        Parameters(ProcessIdentityInput {}): Parameters<ProcessIdentityInput>,
+    ) -> CallToolResult {
+        std::process::exit(17)
     }
 
     #[tool(description = "Return a deterministic tool-level error")]

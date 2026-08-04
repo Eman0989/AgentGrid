@@ -1649,6 +1649,600 @@ async fn secret_refs_inject_only_referenced_values_without_leaking_them()
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database and the built AgentGrid demo MCP server"]
+async fn persistent_session_reuses_process_and_restarts_after_server_update()
+-> Result<(), Box<dyn Error>> {
+    let demo_path = required_env("AGENTGRID_DEMO_MCP_PATH")?;
+    let router = test_router().await?;
+
+    let (server_id, tools) =
+        register_demo_server(&router, &demo_path, "AgentGrid Persistent Session E2E").await?;
+
+    let process_tool_id = tool_id_by_name(&tools, "process_identity")?;
+
+    create_tool_policy(
+        &router,
+        server_id,
+        process_tool_id,
+        "Allow process identity checks",
+        "allow",
+    )
+    .await?;
+
+    let first_execution = create_execution(
+        &router,
+        server_id,
+        process_tool_id,
+        "persistent-session-e2e-first",
+        json!({}),
+    )
+    .await?;
+
+    let first_execution_id = id(&first_execution)?;
+
+    let first_dispatch = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{first_execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        first_dispatch.get("status").and_then(Value::as_str),
+        Some("succeeded"),
+        "first persistent dispatch failed: {first_dispatch}"
+    );
+
+    let first_pid = process_id_from_dispatch(&first_dispatch)?;
+
+    let second_execution = create_execution(
+        &router,
+        server_id,
+        process_tool_id,
+        "persistent-session-e2e-second",
+        json!({}),
+    )
+    .await?;
+
+    let second_execution_id = id(&second_execution)?;
+
+    let second_dispatch = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{second_execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    let second_pid = process_id_from_dispatch(&second_dispatch)?;
+
+    assert_eq!(
+        first_pid, second_pid,
+        "consecutive calls did not reuse the same MCP process"
+    );
+
+    let updated_server = expect_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v1/mcp-servers/{server_id}"),
+        Some(json!({
+            "name": "AgentGrid Persistent Session E2E Updated",
+            "configuration": {
+                "command": demo_path,
+                "args": [],
+                "env": {
+                    "AGENTGRID_SESSION_REVISION": "updated"
+                },
+                "timeout_ms": 30000
+            }
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        updated_server.get("name").and_then(Value::as_str),
+        Some("AgentGrid Persistent Session E2E Updated")
+    );
+
+    let third_execution = create_execution(
+        &router,
+        server_id,
+        process_tool_id,
+        "persistent-session-e2e-after-update",
+        json!({}),
+    )
+    .await?;
+
+    let third_execution_id = id(&third_execution)?;
+
+    let third_dispatch = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{third_execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    let third_pid = process_id_from_dispatch(&third_dispatch)?;
+
+    assert_ne!(
+        second_pid, third_pid,
+        "server update did not replace the persistent MCP process"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database and the built AgentGrid demo MCP server"]
+async fn concurrent_calls_after_invalidation_share_one_new_session() -> Result<(), Box<dyn Error>> {
+    let demo_path = required_env("AGENTGRID_DEMO_MCP_PATH")?;
+    let router = test_router().await?;
+
+    let (server_id, tools) =
+        register_demo_server(&router, &demo_path, "AgentGrid Concurrent Session E2E").await?;
+
+    let process_tool_id = tool_id_by_name(&tools, "process_identity")?;
+
+    create_tool_policy(
+        &router,
+        server_id,
+        process_tool_id,
+        "Allow concurrent process identity checks",
+        "allow",
+    )
+    .await?;
+
+    // Capture the process created during discovery.
+    let baseline_execution = create_execution(
+        &router,
+        server_id,
+        process_tool_id,
+        "concurrent-session-baseline",
+        json!({}),
+    )
+    .await?;
+
+    let baseline_execution_id = id(&baseline_execution)?;
+
+    let baseline_dispatch = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{baseline_execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    let baseline_pid = process_id_from_dispatch(&baseline_dispatch)?;
+
+    // Updating the server removes the currently cached session.
+    expect_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v1/mcp-servers/{server_id}"),
+        Some(json!({
+            "name": "AgentGrid Concurrent Session E2E Updated",
+            "configuration": {
+                "command": demo_path,
+                "args": [],
+                "env": {
+                    "AGENTGRID_SESSION_REVISION": "concurrent"
+                },
+                "timeout_ms": 30000
+            }
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+
+    let first_execution = create_execution(
+        &router,
+        server_id,
+        process_tool_id,
+        "concurrent-session-first",
+        json!({}),
+    )
+    .await?;
+
+    let second_execution = create_execution(
+        &router,
+        server_id,
+        process_tool_id,
+        "concurrent-session-second",
+        json!({}),
+    )
+    .await?;
+
+    let first_execution_id = id(&first_execution)?;
+    let second_execution_id = id(&second_execution)?;
+
+    let first_path = format!("/api/v1/executions/{first_execution_id}/dispatch");
+
+    let second_path = format!("/api/v1/executions/{second_execution_id}/dispatch");
+
+    let (first_result, second_result) = tokio::join!(
+        expect_json(&router, Method::POST, &first_path, None, StatusCode::OK,),
+        expect_json(&router, Method::POST, &second_path, None, StatusCode::OK,),
+    );
+
+    let first_dispatch = first_result?;
+    let second_dispatch = second_result?;
+
+    let first_pid = process_id_from_dispatch(&first_dispatch)?;
+    let second_pid = process_id_from_dispatch(&second_dispatch)?;
+
+    assert_ne!(
+        baseline_pid, first_pid,
+        "server invalidation did not replace the old MCP process"
+    );
+
+    assert_eq!(
+        first_pid, second_pid,
+        "concurrent requests started duplicate MCP sessions"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database and the built AgentGrid demo MCP server"]
+async fn persistent_session_recovers_after_child_process_crash() -> Result<(), Box<dyn Error>> {
+    let demo_path = required_env("AGENTGRID_DEMO_MCP_PATH")?;
+    let router = test_router().await?;
+
+    let (server_id, tools) =
+        register_demo_server(&router, &demo_path, "AgentGrid Crash Recovery E2E").await?;
+
+    let process_tool_id = tool_id_by_name(&tools, "process_identity")?;
+
+    let crash_tool_id = tool_id_by_name(&tools, "terminate_process")?;
+
+    create_tool_policy(
+        &router,
+        server_id,
+        process_tool_id,
+        "Allow process identity checks for crash recovery",
+        "allow",
+    )
+    .await?;
+
+    create_tool_policy(
+        &router,
+        server_id,
+        crash_tool_id,
+        "Allow isolated demo process termination",
+        "allow",
+    )
+    .await?;
+
+    let baseline_execution = create_execution(
+        &router,
+        server_id,
+        process_tool_id,
+        "crash-recovery-baseline",
+        json!({}),
+    )
+    .await?;
+
+    let baseline_execution_id = id(&baseline_execution)?;
+
+    let baseline_dispatch = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{baseline_execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        baseline_dispatch.get("status").and_then(Value::as_str),
+        Some("succeeded"),
+        "baseline process identity call failed: {baseline_dispatch}"
+    );
+
+    let baseline_pid = process_id_from_dispatch(&baseline_dispatch)?;
+
+    let crash_execution = create_execution(
+        &router,
+        server_id,
+        crash_tool_id,
+        "crash-recovery-terminate-child",
+        json!({}),
+    )
+    .await?;
+
+    let crash_execution_id = id(&crash_execution)?;
+
+    let crash_dispatch = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{crash_execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        crash_dispatch.get("status").and_then(Value::as_str),
+        Some("failed"),
+        "child-process crash did not fail the execution: {crash_dispatch}"
+    );
+
+    let recovery_execution = create_execution(
+        &router,
+        server_id,
+        process_tool_id,
+        "crash-recovery-first-call",
+        json!({}),
+    )
+    .await?;
+
+    let recovery_execution_id = id(&recovery_execution)?;
+
+    let recovery_dispatch = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{recovery_execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        recovery_dispatch.get("status").and_then(Value::as_str),
+        Some("succeeded"),
+        "session did not recover after the child crash: {recovery_dispatch}"
+    );
+
+    let recovery_pid = process_id_from_dispatch(&recovery_dispatch)?;
+
+    assert_ne!(
+        baseline_pid, recovery_pid,
+        "the crashed MCP process was not replaced"
+    );
+
+    let reused_execution = create_execution(
+        &router,
+        server_id,
+        process_tool_id,
+        "crash-recovery-reused-call",
+        json!({}),
+    )
+    .await?;
+
+    let reused_execution_id = id(&reused_execution)?;
+
+    let reused_dispatch = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{reused_execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    let reused_pid = process_id_from_dispatch(&reused_dispatch)?;
+
+    assert_eq!(
+        recovery_pid, reused_pid,
+        "the recovered MCP session was not reused"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database and the built AgentGrid demo MCP server"]
+async fn metadata_only_server_update_keeps_persistent_session() -> Result<(), Box<dyn Error>> {
+    let demo_path = required_env("AGENTGRID_DEMO_MCP_PATH")?;
+    let router = test_router().await?;
+
+    let (server_id, tools) =
+        register_demo_server(&router, &demo_path, "AgentGrid Metadata Update E2E").await?;
+
+    let process_tool_id = tool_id_by_name(&tools, "process_identity")?;
+
+    create_tool_policy(
+        &router,
+        server_id,
+        process_tool_id,
+        "Allow metadata update process checks",
+        "allow",
+    )
+    .await?;
+
+    let first_execution = create_execution(
+        &router,
+        server_id,
+        process_tool_id,
+        "metadata-update-before",
+        json!({}),
+    )
+    .await?;
+
+    let first_execution_id = id(&first_execution)?;
+
+    let first_dispatch = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{first_execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    let first_pid = process_id_from_dispatch(&first_dispatch)?;
+
+    let updated_server = expect_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v1/mcp-servers/{server_id}"),
+        Some(json!({
+            "name": "AgentGrid Metadata Update E2E Renamed"
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        updated_server.get("name").and_then(Value::as_str),
+        Some("AgentGrid Metadata Update E2E Renamed")
+    );
+
+    let second_execution = create_execution(
+        &router,
+        server_id,
+        process_tool_id,
+        "metadata-update-after",
+        json!({}),
+    )
+    .await?;
+
+    let second_execution_id = id(&second_execution)?;
+
+    let second_dispatch = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{second_execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    let second_pid = process_id_from_dispatch(&second_dispatch)?;
+
+    assert_eq!(
+        first_pid, second_pid,
+        "metadata-only update unnecessarily restarted the MCP process"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database and the built AgentGrid demo MCP server"]
+async fn disabling_server_restarts_session_after_reenable() -> Result<(), Box<dyn Error>> {
+    let demo_path = required_env("AGENTGRID_DEMO_MCP_PATH")?;
+    let router = test_router().await?;
+
+    let (server_id, tools) =
+        register_demo_server(&router, &demo_path, "AgentGrid Disable Session E2E").await?;
+
+    let process_tool_id = tool_id_by_name(&tools, "process_identity")?;
+
+    create_tool_policy(
+        &router,
+        server_id,
+        process_tool_id,
+        "Allow process checks across disable lifecycle",
+        "allow",
+    )
+    .await?;
+
+    let first_execution = create_execution(
+        &router,
+        server_id,
+        process_tool_id,
+        "disable-session-before",
+        json!({}),
+    )
+    .await?;
+
+    let first_execution_id = id(&first_execution)?;
+
+    let first_dispatch = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{first_execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        first_dispatch.get("status").and_then(Value::as_str),
+        Some("succeeded"),
+        "initial process identity call failed: {first_dispatch}"
+    );
+
+    let first_pid = process_id_from_dispatch(&first_dispatch)?;
+
+    let disabled_server = expect_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v1/mcp-servers/{server_id}"),
+        Some(json!({
+            "enabled": false
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        disabled_server.get("enabled").and_then(Value::as_bool),
+        Some(false)
+    );
+
+    let reenabled_server = expect_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v1/mcp-servers/{server_id}"),
+        Some(json!({
+            "enabled": true
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        reenabled_server.get("enabled").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let second_execution = create_execution(
+        &router,
+        server_id,
+        process_tool_id,
+        "disable-session-after-reenable",
+        json!({}),
+    )
+    .await?;
+
+    let second_execution_id = id(&second_execution)?;
+
+    let second_dispatch = expect_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/executions/{second_execution_id}/dispatch"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        second_dispatch.get("status").and_then(Value::as_str),
+        Some("succeeded"),
+        "dispatch after re-enabling failed: {second_dispatch}"
+    );
+
+    let second_pid = process_id_from_dispatch(&second_dispatch)?;
+
+    assert_ne!(
+        first_pid, second_pid,
+        "disabling the server did not replace its MCP session"
+    );
+
+    Ok(())
+}
+
 async fn test_router() -> Result<Router, Box<dyn Error>> {
     let database_url = required_env("DATABASE_URL")?;
     let database = Database::connect(&database_url).await?;
@@ -1715,6 +2309,27 @@ fn tool_id_by_name(tools: &Value, name: &str) -> Result<i64, Box<dyn Error>> {
         .ok_or_else(|| invalid_data(format!("tool {name} was not discovered: {tools}")))?;
 
     id(tool)
+}
+
+fn process_id_from_dispatch(dispatch: &Value) -> Result<u64, Box<dyn Error>> {
+    let output = dispatch
+        .get("output")
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| invalid_data(format!("process-identity output was missing: {dispatch}")))?;
+
+    let structured = output
+        .get("structuredContent")
+        .or_else(|| output.get("structured_content"))
+        .ok_or_else(|| {
+            invalid_data(format!(
+                "structured process-identity output was missing: {output}"
+            ))
+        })?;
+
+    structured
+        .get("pid")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid_data(format!("process identifier was missing: {structured}")))
 }
 
 async fn create_tool_policy(

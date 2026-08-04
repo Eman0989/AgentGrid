@@ -14,9 +14,11 @@ use serde_json::{Map, Value};
 use tokio::{process::Command, time::timeout};
 
 mod secrets;
+mod session_manager;
 
 use secrets::resolve_secret_environment;
 pub use secrets::validate_secret_refs;
+pub use session_manager::StdioSessionManager;
 
 /// Default timeout used for MCP initialization and tool calls.
 pub const DEFAULT_STDIO_TIMEOUT_MS: u64 = 30_000;
@@ -260,12 +262,12 @@ fn configure_child_process_environment(
     command.envs(secret_environment);
 }
 
-/// Starts one stdio MCP server, performs one tool call, and
-/// shuts the server down.
+/// Starts one disposable stdio MCP server, performs one tool call,
+/// and shuts the server down.
 ///
-/// A new child process is used for each call during this initial
-/// implementation. Persistent connection pooling can be added
-/// after lifecycle dispatch is working end to end.
+/// AgentGrid API routes use [`StdioSessionManager`] for persistent
+/// session reuse. This function remains available for callers that
+/// require strict process isolation for one operation.
 pub async fn call_stdio_tool(
     configuration: &Value,
     secret_refs: &Value,
@@ -337,8 +339,11 @@ pub async fn call_stdio_tool(
     Ok(McpCallOutcome { output, is_error })
 }
 
-/// Starts one stdio MCP server, retrieves every advertised tool,
-/// and shuts the server down.
+/// Starts one disposable stdio MCP server, retrieves every
+/// advertised tool, and shuts the server down.
+///
+/// AgentGrid API routes use [`StdioSessionManager`] for persistent
+/// discovery and execution sessions.
 pub async fn discover_stdio_tools(
     configuration: &Value,
     secret_refs: &Value,

@@ -1,7 +1,7 @@
 //! Versioned HTTP routes for AgentGrid control-plane resources.
 
 use agentgrid_db::{McpServer, NewMcpServer, NewPolicy, NewTool, Policy, Tool};
-use agentgrid_mcp::{discover_stdio_tools, validate_secret_refs};
+use agentgrid_mcp::validate_secret_refs;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -492,6 +492,11 @@ async fn update_mcp_server(
 ) -> Result<Json<McpServer>, ApiError> {
     request.validate()?;
 
+    let invalidates_session = request.transport.is_some()
+        || request.configuration.is_some()
+        || request.secret_refs.is_some()
+        || request.enabled.is_some();
+
     let repository = state.repository()?;
 
     let existing_server = repository
@@ -507,6 +512,14 @@ async fn update_mcp_server(
         .await
         .map_err(ApiError::database)?
         .ok_or_else(|| ApiError::not_found("MCP server", server_id))?;
+
+    if invalidates_session && let Err(error) = state.mcp_sessions().invalidate(server_id).await {
+        tracing::warn!(
+            server_id,
+            %error,
+            "failed to close MCP session after server update"
+        );
+    }
 
     Ok(Json(server))
 }
@@ -524,6 +537,14 @@ async fn delete_mcp_server(
 
     if !deleted {
         return Err(ApiError::not_found("MCP server", server_id));
+    }
+
+    if let Err(error) = state.mcp_sessions().invalidate(server_id).await {
+        tracing::warn!(
+            server_id,
+            %error,
+            "failed to close MCP session after server deletion"
+        );
     }
 
     Ok(StatusCode::NO_CONTENT)
@@ -553,7 +574,9 @@ async fn discover_tools(
         ));
     }
 
-    let discovered_tools = discover_stdio_tools(&server.configuration, &server.secret_refs)
+    let discovered_tools = state
+        .mcp_sessions()
+        .discover_tools(server_id, &server.configuration, &server.secret_refs)
         .await
         .map_err(ApiError::mcp_gateway)?;
 

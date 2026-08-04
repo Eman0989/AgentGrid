@@ -1776,6 +1776,131 @@ async fn persistent_session_reuses_process_and_restarts_after_server_update()
         "server update did not replace the persistent MCP process"
     );
 
+    let session_status = expect_json(
+        &router,
+        Method::GET,
+        "/api/v1/mcp-sessions/status",
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_eq!(
+        session_status.get("tracked_slots").and_then(Value::as_u64),
+        Some(1),
+        "unexpected tracked-session count: {session_status}"
+    );
+
+    assert_eq!(
+        session_status
+            .get("active_sessions")
+            .and_then(Value::as_u64),
+        Some(1),
+        "unexpected active-session count: {session_status}"
+    );
+
+    let counters = session_status
+        .get("counters")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            invalid_data(format!(
+                "session lifecycle counters were missing: {session_status}"
+            ))
+        })?;
+
+    assert_eq!(counters.get("starts").and_then(Value::as_u64), Some(2));
+
+    assert_eq!(counters.get("reuses").and_then(Value::as_u64), Some(2));
+
+    assert_eq!(
+        counters.get("invalidations").and_then(Value::as_u64),
+        Some(1)
+    );
+
+    assert_eq!(counters.get("crashes").and_then(Value::as_u64), Some(0));
+
+    assert_eq!(counters.get("timeouts").and_then(Value::as_u64), Some(0));
+
+    let sessions = session_status
+        .get("sessions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            invalid_data(format!(
+                "session snapshot list was missing: {session_status}"
+            ))
+        })?;
+
+    assert_eq!(
+        sessions.len(),
+        1,
+        "unexpected session snapshot count: {session_status}"
+    );
+
+    let active_session = sessions[0].as_object().ok_or_else(|| {
+        invalid_data(format!(
+            "session snapshot was not an object: {}",
+            sessions[0]
+        ))
+    })?;
+
+    assert_eq!(
+        active_session.get("server_id").and_then(Value::as_i64),
+        Some(server_id)
+    );
+
+    assert_eq!(
+        active_session.get("state").and_then(Value::as_str),
+        Some("active")
+    );
+
+    assert_eq!(
+        active_session.get("generation").and_then(Value::as_u64),
+        Some(2)
+    );
+
+    assert_eq!(
+        active_session
+            .get("operation_count")
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+
+    let started_at = active_session
+        .get("started_at_unix_ms")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            invalid_data(format!(
+                "session start timestamp was missing: {active_session:?}"
+            ))
+        })?;
+
+    let last_used_at = active_session
+        .get("last_used_at_unix_ms")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            invalid_data(format!(
+                "session last-used timestamp was missing: {active_session:?}"
+            ))
+        })?;
+
+    assert!(started_at > 0);
+    assert!(last_used_at >= started_at);
+
+    for sensitive_field in [
+        "configuration",
+        "command",
+        "args",
+        "env",
+        "cwd",
+        "secret_refs",
+        "secrets",
+    ] {
+        assert!(
+            !active_session.contains_key(sensitive_field),
+            "session observability exposed sensitive runtime fields"
+        );
+    }
+
     Ok(())
 }
 

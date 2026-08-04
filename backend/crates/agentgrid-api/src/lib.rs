@@ -86,6 +86,7 @@ pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/api/v1/status", get(api_status))
+        .route("/api/v1/mcp-sessions/status", get(mcp_session_status))
         .merge(control_plane::router())
         .merge(execution::router())
         .merge(approval::router())
@@ -140,6 +141,12 @@ async fn api_status(State(state): State<AppState>) -> Json<ApiStatusResponse> {
     })
 }
 
+async fn mcp_session_status(
+    State(state): State<AppState>,
+) -> Json<agentgrid_mcp::StdioSessionManagerSnapshot> {
+    Json(state.mcp_sessions().snapshot().await)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ApiStatusResponse, AppState, ErrorResponse, HealthResponse, app};
@@ -188,6 +195,35 @@ mod tests {
         assert_eq!(payload.api_version, "v1");
         assert_eq!(payload.database, "not_configured");
         assert!(payload.accepting_requests);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_status_route_returns_empty_snapshot() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let response = app(AppState::without_database())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/mcp-sessions/status")
+                    .body(Body::empty())?,
+            )
+            .await?;
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = response.into_body().collect().await?.to_bytes();
+
+        let payload: agentgrid_mcp::StdioSessionManagerSnapshot = serde_json::from_slice(&body)?;
+
+        assert_eq!(payload.tracked_slots, 0);
+        assert_eq!(payload.active_sessions, 0);
+        assert_eq!(payload.counters.starts, 0);
+        assert_eq!(payload.counters.reuses, 0);
+        assert_eq!(payload.counters.invalidations, 0);
+        assert_eq!(payload.counters.crashes, 0);
+        assert_eq!(payload.counters.timeouts, 0);
+        assert!(payload.sessions.is_empty());
 
         Ok(())
     }

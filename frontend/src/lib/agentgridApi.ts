@@ -114,8 +114,33 @@ export type CreateExecutionInput = {
   input?: Record<string, unknown>;
 };
 
+export type McpSessionCountersSnapshot = {
+  starts: number;
+  reuses: number;
+  invalidations: number;
+  crashes: number;
+  timeouts: number;
+};
+
+export type McpSessionSnapshot = {
+  server_id: number;
+  state: string;
+  generation: number;
+  started_at_unix_ms: number;
+  last_used_at_unix_ms: number;
+  operation_count: number;
+};
+
+export type McpSessionManagerSnapshot = {
+  tracked_slots: number;
+  active_sessions: number;
+  sessions: McpSessionSnapshot[];
+  counters: McpSessionCountersSnapshot;
+};
+
 export type DashboardSnapshot = {
   status: ApiStatus;
+  mcpSessions: McpSessionManagerSnapshot;
   servers: McpServer[];
   tools: Tool[];
   policies: Policy[];
@@ -291,8 +316,18 @@ export async function decideExecutionApproval(
 export async function loadDashboardSnapshot(
   signal?: AbortSignal,
 ): Promise<DashboardSnapshot> {
-  const [status, servers, policies, executions] = await Promise.all([
+  const [
+    status,
+    mcpSessions,
+    servers,
+    policies,
+    executions,
+  ] = await Promise.all([
     requestJson<ApiStatus>("/api/v1/status", { signal }),
+    requestJson<McpSessionManagerSnapshot>(
+      "/api/v1/mcp-sessions/status",
+      { signal },
+    ),
     requestJson<McpServer[]>("/api/v1/mcp-servers", { signal }),
     requestJson<Policy[]>("/api/v1/policies", { signal }),
     requestJson<Execution[]>("/api/v1/executions?limit=20", { signal }),
@@ -306,6 +341,7 @@ export async function loadDashboardSnapshot(
 
   return {
     status,
+    mcpSessions,
     servers,
     tools: toolGroups.flat(),
     policies,

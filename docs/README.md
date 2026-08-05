@@ -25,3 +25,8 @@ tracked examples must contain placeholders rather than usable secrets.
 ## Case study
 
 - [Technical case study](case-study/README.md) — engineering design, execution lifecycle, trade-offs, testing, and results
+
+## Releases
+
+- [AgentGrid v0.2.0](releases/v0.2.0.md) — release highlights, validation, compatibility, and startup
+- [Project changelog](../CHANGELOG.md) — version history

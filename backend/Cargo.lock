@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agentgrid-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentgrid-core",
  "agentgrid-db",
@@ -25,11 +25,11 @@ dependencies = [
 
 [[package]]
 name = "agentgrid-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "agentgrid-db"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "agentgrid-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rmcp",
  "schemars",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "agentgrid-policy"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "ahash"

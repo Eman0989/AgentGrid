@@ -24,7 +24,10 @@ async fn main() -> Result<(), DynError> {
 
     info!("PostgreSQL connected and migrations applied");
 
-    let listener = TcpListener::bind(DEFAULT_ADDRESS).await?;
+    let bind_address =
+        env::var("AGENTGRID_BIND_ADDRESS").unwrap_or_else(|_| DEFAULT_ADDRESS.to_string());
+
+    let listener = TcpListener::bind(&bind_address).await?;
     let address = listener.local_addr()?;
 
     info!(%address, "AgentGrid API listening");

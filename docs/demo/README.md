@@ -1,23 +1,38 @@
 # AgentGrid Deterministic MCP Demo
 
-This guide verifies AgentGrid's complete browser workflow with the deterministic MCP server included in the repository.
+This walkthrough proves the complete AgentGrid v1 path:
+
+```text
+dashboard -> HTTP API -> policy evaluation -> PostgreSQL
+          -> persistent MCP session -> stdio MCP tool -> execution record
+```
+
+It also demonstrates schema validation, controlled tool failure, session reuse,
+and the Operations dashboard.
 
 ## Prerequisites
 
-- Docker Desktop
-- Node.js and npm
-- Rust and Cargo
-- Frontend dependencies installed
-- PostgreSQL container named `agentgrid-postgres`
-- Root `.env` containing the local `DATABASE_URL`
+Complete the [local setup guide](../setup.md), including:
 
-Run all commands from the repository root.
+- frontend dependencies installed
+- PostgreSQL running
+- backend `.env` configured
+- Rust toolchain available
 
 ## 1. Start PostgreSQL
 
 ```bash
-docker start agentgrid-postgres
-docker exec agentgrid-postgres pg_isready -U agentgrid -d agentgrid
+docker compose \
+  --env-file infra/postgres/.env \
+  -f infra/postgres/compose.yml \
+  up -d
+```
+
+Check readiness:
+
+```bash
+docker exec agentgrid-postgres \
+  pg_isready -U agentgrid -d agentgrid
 ```
 
 Expected output includes `accepting connections`.
@@ -64,11 +79,13 @@ Open **MCP Servers** and register:
 
 Save the server and click **Discover tools**.
 
-Expected tools:
+Expected public demo tools:
 
 - `echo`
 - `add_numbers`
 - `return_error`
+
+The binary also contains an environment-presence tool used by security tests.
 
 ## 5. Create an allow policy
 
@@ -84,7 +101,10 @@ Open **Policies** and create:
 | Conditions | `{}` |
 | Enabled | Yes |
 
-## 6. Verify success
+AgentGrid uses lower numeric priority values first. A more specific matching
+policy can therefore govern the demo server ahead of unrelated global rules.
+
+## 6. Verify a successful execution
 
 Open **Executions**, select `AgentGrid Demo MCP` and `echo`, then use:
 
@@ -96,7 +116,13 @@ Open **Executions**, select `AgentGrid Demo MCP` and `echo`, then use:
 
 Create the execution and click **Dispatch**.
 
-Expected final status: `Succeeded`.
+Expected final status:
+
+```text
+Succeeded
+```
+
+The output should contain the original message.
 
 ## 7. Verify schema validation
 
@@ -109,7 +135,8 @@ Select `add_numbers` and try invalid input:
 }
 ```
 
-AgentGrid should reject it before dispatch.
+AgentGrid should reject it before MCP dispatch because the discovered schema
+requires integers.
 
 Then use valid input:
 
@@ -134,15 +161,70 @@ Select `return_error` and use:
 
 Create and dispatch the execution.
 
-Expected final status: `Failed`. The execution should remain visible and inspectable.
+Expected final status:
 
-## 9. Verify the repository
+```text
+Failed
+```
+
+The failure remains visible and inspectable in the execution history.
+
+## 9. Verify persistent session reuse
+
+Restart the backend before this check when a clean counter baseline is
+important.
+
+Open **Operations** and press **Refresh**. Before any tool call, a fresh backend
+normally shows zero active sessions and zero counters.
+
+Dispatch two successful tools against `AgentGrid Demo MCP`, then refresh
+**Operations** again.
+
+Expected values for a clean two-call run:
+
+```text
+Tracked slots: 1
+Active sessions: 1
+Session starts: 1
+Session reuses: 1
+Generation: 1
+Operations: 2
+```
+
+The exact timestamps and database identifiers vary by environment.
+
+You can inspect the same safe snapshot directly:
+
+```bash
+curl --fail --silent --show-error \
+  http://127.0.0.1:8080/api/v1/mcp-sessions/status |
+python3 -m json.tool
+```
+
+The response intentionally excludes command arguments, environment values, and
+resolved secrets.
+
+## 10. Verify the repository
+
+Run standard checks:
 
 ```bash
 npm run verify
 ```
 
-The deterministic server source is:
+Run PostgreSQL repository integration tests:
+
+```bash
+npm run test:integration
+```
+
+Run the complete MCP end-to-end suite:
+
+```bash
+npm run test:mcp:e2e
+```
+
+## Demo server source
 
 ```text
 backend/crates/agentgrid-mcp/src/bin/agentgrid-demo-mcp.rs

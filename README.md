@@ -564,6 +564,24 @@ python3 -m json.tool
 
 ---
 
+## 📸 Visual Proof
+
+### Operations dashboard
+
+The AgentGrid operations dashboard exposes the current control-plane state,
+including registered MCP servers, execution history, policy activity, and
+persistent MCP session observability.
+
+<p align="center">
+  <img
+    src="./docs/assets/dashboard-overview.png"
+    alt="AgentGrid operations and MCP observability dashboard"
+    width="100%"
+  />
+</p>
+
+---
+
 ## 🔌 Main API Endpoints
 
 ### Status

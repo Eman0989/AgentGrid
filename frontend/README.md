@@ -1,75 +1,118 @@
-# React + TypeScript + Vite
+# AgentGrid Frontend
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+The AgentGrid frontend is a React and TypeScript operations interface built
+with Vite, Tailwind CSS, Motion, Three.js, and React Three Fiber.
 
-Currently, two official plugins are available:
+It contains two distinct experiences:
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+1. a cinematic control-plane introduction
+2. the operational dashboard
 
-## React Compiler
+Backend and dashboard work should not modify the cinematic sequence unless the
+change is explicitly about that experience.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Dashboard sections
 
-## Expanding the ESLint configuration
+The dashboard currently includes:
 
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
+- **Overview** — API, database, server, tool, policy, and execution summaries
+- **Operations** — persistent MCP session health and lifecycle counters
+- **Executions** — governed execution creation, dispatch, and status
+- **Policies** — policy administration and approval handling
+- **MCP Servers** — server configuration and tool discovery
+- additional registry and audit-oriented views
 
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
+## API integration
 
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
+The centralized API client is:
 
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-
+```text
+src/lib/agentgridApi.ts
 ```
 
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
+In development, Vite proxies `/api` requests to:
 
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
-
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-
+```text
+http://127.0.0.1:8080
 ```
+
+The dashboard snapshot loads:
+
+- API and database status
+- MCP session status
+- registered MCP servers
+- discovered tools
+- policies
+- recent executions
+
+## Development
+
+Install dependencies from the repository root:
+
+```bash
+npm run frontend:install
+```
+
+Start Vite:
+
+```bash
+npm run dev
+```
+
+Create a production build:
+
+```bash
+npm run build
+```
+
+Preview the production build:
+
+```bash
+npm run preview
+```
+
+The local development URL is normally:
+
+```text
+http://localhost:5173
+```
+
+## Direct frontend commands
+
+From `frontend/`:
+
+```bash
+npm run dev
+npm run build
+npm run lint
+npm run preview
+```
+
+## Linting note
+
+The repository's full ESLint configuration includes strict React hook rules.
+When changing operational code, do not silence or broadly reformat unrelated
+cinematic code. Validate new or modified isolated files directly and preserve
+existing behavior.
+
+## Operational component
+
+Persistent MCP session observability is rendered by:
+
+```text
+src/components/McpSessionObservability.tsx
+```
+
+The component displays safe operational fields only. It must not display MCP
+configuration values, process environments, command arguments, or resolved
+secrets.
+
+## Build output
+
+Vite writes production assets to:
+
+```text
+frontend/dist/
+```
+
+The generated directory is ignored by Git.

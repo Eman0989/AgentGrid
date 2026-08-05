@@ -920,3 +920,23 @@ Rust · React · TypeScript · PostgreSQL · MCP
 Built by **Emaan Javaid**
 
 </div>
+
+## Docker Compose
+
+Run the complete AgentGrid stack with one command:
+
+```bash
+docker compose up --build
+```
+
+Run it in the background and wait for all services to become healthy:
+
+```bash
+docker compose up --build --detach --wait
+```
+
+Open `http://localhost:3000`.
+
+The stack includes PostgreSQL, the Rust API, the bundled demo MCP server, and the production React frontend served by Nginx.
+
+See [`infra/docker/README.md`](infra/docker/README.md) for configuration, health checks, logs, and reset instructions.

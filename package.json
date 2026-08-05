@@ -19,6 +19,11 @@
     "test:integration": "bash scripts/run-db-integration-tests.sh",
     "test:integration:ci": "cargo test --manifest-path backend/Cargo.toml -p agentgrid-db --test control_plane_repository -- --ignored --test-threads=1",
     "test:mcp:e2e": "bash scripts/run-mcp-e2e-tests.sh",
-    "test:mcp:e2e:ci": "cargo build --manifest-path backend/Cargo.toml -p agentgrid-mcp --bin agentgrid-demo-mcp && AGENTGRID_DEMO_MCP_PATH=\"$PWD/backend/target/debug/agentgrid-demo-mcp\" cargo test --manifest-path backend/Cargo.toml -p agentgrid-api --test mcp_e2e -- --ignored --test-threads=1"
+    "test:mcp:e2e:ci": "cargo build --manifest-path backend/Cargo.toml -p agentgrid-mcp --bin agentgrid-demo-mcp && AGENTGRID_DEMO_MCP_PATH=\"$PWD/backend/target/debug/agentgrid-demo-mcp\" cargo test --manifest-path backend/Cargo.toml -p agentgrid-api --test mcp_e2e -- --ignored --test-threads=1",
+    "docker:config": "docker compose -f compose.yml config",
+    "docker:build": "docker compose -f compose.yml build",
+    "docker:up": "docker compose -f compose.yml up --build",
+    "docker:down": "docker compose -f compose.yml down",
+    "docker:reset": "docker compose -f compose.yml down --volumes"
   }
 }

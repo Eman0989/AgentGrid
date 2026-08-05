@@ -3184,6 +3184,9 @@ const dashboardSectionCopy: Record<
 }
 
 function DashboardScreen() {
+  const isPortfolioDemo =
+    import.meta.env.VITE_AGENTGRID_DEMO_MODE === "true"
+
   const [activeSection, setActiveSection] =
     useState<DashboardSection>("overview")
 
@@ -3510,6 +3513,12 @@ function DashboardScreen() {
       <div className="absolute inset-0 bg-[radial-gradient(circle_at_65%_0%,rgba(183,65,14,0.09),transparent_32%)]" />
 
       <div className="relative flex h-full">
+        {isPortfolioDemo && (
+          <div className="pointer-events-none absolute right-4 top-4 z-50 max-w-[280px] border border-[#6B2E1A] bg-[#130B07]/95 px-3 py-2 font-mono text-[7px] uppercase leading-4 tracking-[0.12em] text-[#D88A61] shadow-2xl">
+            Portfolio demo · sample data · browser-session changes reset on refresh
+          </div>
+        )}
+
         <aside className="hidden w-[228px] shrink-0 border-r border-[#2A1A14] bg-[#090706]/95 p-5 lg:flex lg:flex-col">
           <AgentGridLogo />
 

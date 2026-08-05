@@ -1,3 +1,5 @@
+import { demoRequestJson } from "./demoAgentgridApi";
+
 export type ApiStatus = {
   status: string;
   service: string;
@@ -166,6 +168,10 @@ async function requestJson<T>(
   options: RequestOptions = {},
 ): Promise<T> {
   const { signal, method = "GET", body } = options;
+
+  if (import.meta.env.VITE_AGENTGRID_DEMO_MODE === "true") {
+    return demoRequestJson<T>(path, options);
+  }
 
   const headers: Record<string, string> = {
     Accept: "application/json",

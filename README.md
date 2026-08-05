@@ -921,6 +921,16 @@ Built by **Emaan Javaid**
 
 </div>
 
+## 📖 Technical Case Study
+
+A detailed engineering case study explains AgentGrid's problem definition,
+Rust workspace architecture, governed execution lifecycle, policy engine,
+persistent MCP sessions, secret boundary, PostgreSQL transactions, testing
+strategy, deployment model, trade-offs, and results.
+
+Read the
+[AgentGrid Technical Case Study](docs/case-study/README.md).
+
 ## Docker Compose
 
 Run the complete AgentGrid stack with one command:

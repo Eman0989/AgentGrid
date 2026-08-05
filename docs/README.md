@@ -21,3 +21,7 @@ than presented as completed features.
 
 Local credentials belong only in ignored `.env` files. Documentation and
 tracked examples must contain placeholders rather than usable secrets.
+
+## Case study
+
+- [Technical case study](case-study/README.md) — engineering design, execution lifecycle, trade-offs, testing, and results

@@ -17,7 +17,7 @@
 
 [![Release](https://img.shields.io/badge/release-v0.2.0-18181b?style=for-the-badge&logo=github)](https://github.com/Eman0989/AgentGrid/releases/tag/v0.2.0)
 
-[Changelog](CHANGELOG.md) · [v0.2.0 release notes](docs/releases/v0.2.0.md)
+[Live portfolio demo](https://eman0989.github.io/AgentGrid/) · [Changelog](CHANGELOG.md) · [v0.2.0 release notes](docs/releases/v0.2.0.md)
 [![AgentGrid CI](https://img.shields.io/github/actions/workflow/status/Eman0989/AgentGrid/ci.yml?branch=main&style=for-the-badge&label=AgentGrid%20CI)](https://github.com/Eman0989/AgentGrid/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/Rust-control%20plane-18181b?style=for-the-badge&logo=rust)
 ![React](https://img.shields.io/badge/React-TypeScript-18181b?style=for-the-badge&logo=react)
